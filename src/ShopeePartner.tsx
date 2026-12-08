@@ -127,20 +127,23 @@ export default function ShopeePartner() {
  }
  function extractPortalToken(raw:string):string{
   const t=raw.trim();
-  // Try to parse as JSON (full get-transaction-list response)
+  // Try to parse as JSON (full get-transaction-list payload/response or quoted string)
   try{
-    const j=JSON.parse(t) as Record<string,unknown>;
-    // data.metadata.token (most common)
-    const inner=j?.data as Record<string,unknown>;
-    const meta=inner?.metadata as Record<string,unknown>;
-    if(typeof meta?.token==='string'&&meta.token.length>10)return meta.token;
-    // metadata.token at top level
-    const topMeta=j?.metadata as Record<string,unknown>;
-    if(typeof topMeta?.token==='string'&&topMeta.token.length>10)return topMeta.token;
-    // token at top level
-    if(typeof j?.token==='string'&&(j.token as string).length>10)return j.token as string;
-  }catch{/* not JSON, use raw */}
-  return t;
+    const j=JSON.parse(t) as unknown;
+    if(typeof j==='string'&&j.trim().length>8)return j.trim();
+    if(j&&typeof j==='object'&&!Array.isArray(j)){
+      const obj=j as Record<string,unknown>;
+      const inner=obj.data as Record<string,unknown>|undefined;
+      const meta=inner?.metadata as Record<string,unknown>|undefined;
+      if(typeof meta?.token==='string'&&meta.token.trim().length>8)return meta.token.trim();
+      const topMeta=obj.metadata as Record<string,unknown>|undefined;
+      if(typeof topMeta?.token==='string'&&topMeta.token.trim().length>8)return topMeta.token.trim();
+      if(typeof obj.token==='string'&&obj.token.trim().length>8)return obj.token.trim();
+    }
+  }catch{/* not JSON, check regex fallback */}
+  const m=/"token"\s*:\s*"([^"]+)"/.exec(t);
+  if(m?.[1]&&m[1].trim().length>8)return m[1].trim();
+  return t.replace(/^["']|["']$/g,'').trim();
  }
  async function connectPortal(e:FormEvent<HTMLFormElement>){
   e.preventDefault();if(!token){merchantEmailInput.current?.scrollIntoView({behavior:'smooth',block:'center'});merchantEmailInput.current?.focus();return;}

@@ -123,9 +123,9 @@ async function portalRequest(fetchImpl, path, token, inner) {
   return payload.data;
 }
 
-function transactionWindow(nowMs = Date.now()) {
+function transactionWindow(days = 7, nowMs = Date.now()) {
   const endTime = Math.floor(nowMs / 1000);
-  return { startTime: endTime - TOKEN_WINDOW_SECONDS, endTime };
+  return { startTime: endTime - days * 86_400, endTime };
 }
 
 async function readStores(fetchImpl, token, storeId) {
@@ -150,12 +150,12 @@ async function readStores(fetchImpl, token, storeId) {
   throw providerFailure('Daftar toko portal Shopee melebihi batas halaman.');
 }
 
-async function readTransactions(fetchImpl, token) {
+async function readTransactions(fetchImpl, token, days = 7) {
   let nextPosition = '';
   const seen = new Set();
   const seenIds = new Set();
   const rows = [];
-  const window = transactionWindow();
+  const window = transactionWindow(days);
   for (let page = 0; page < 20; page++) {
     const data = await portalRequest(fetchImpl, PORTAL_PATHS.transactions, token, {
       pageSize: 10,
@@ -179,7 +179,9 @@ async function readTransactions(fetchImpl, token) {
     }
     let added = 0;
     for (const row of list) {
-      const id = row && typeof row === 'object' ? scopeText(row.transactionId ?? row.id) : '';
+      const id = row && typeof row === 'object'
+        ? (scopeText(row.transactionId ?? row.transaction_id ?? row.id ?? row.externalTransactionId ?? row.displayTransactionId) || JSON.stringify(row))
+        : '';
       if (id && seenIds.has(id)) continue;
       if (id) seenIds.add(id);
       added++;
@@ -192,7 +194,21 @@ async function readTransactions(fetchImpl, token) {
     if (!cursor || list.length === 0) return rows;
     if (!hasExplicitNext && list.length < 10) return rows;
     if (cursor === nextPosition || seen.has(cursor)) {
-      if (!hasExplicitNext) return rows;
+      const realPortalMeta = !hasExplicitNext
+        || hasSummaryShape
+        || Object.hasOwn(data, 'has_more')
+        || Object.hasOwn(data, 'hasMore')
+        || Object.hasOwn(data, 'total_count')
+        || Object.hasOwn(data, 'totalCount');
+      if (realPortalMeta) return rows;
+      console.warn('[shopee-portal] cursor loop detected', {
+        page,
+        keys: Object.keys(data),
+        listLen: list.length,
+        added,
+        hasExplicitNext,
+        sameAsPrev: cursor === nextPosition,
+      });
       throw providerFailure('Cursor transaksi portal Shopee tidak maju.');
     }
     seen.add(cursor);
@@ -245,7 +261,10 @@ export function sanitizePortalTransactions(rows, merchantId, storeId) {
 
 export async function probeShopeePortal({ fetchImpl, token, merchantId, storeId }) {
   const stores = await readStores(fetchImpl, token, storeId);
-  const rows = await readTransactions(fetchImpl, token);
+  let rows = await readTransactions(fetchImpl, token, 7);
+  if ((!storeId || !merchantId) && rows.length === 0) {
+    rows = await readTransactions(fetchImpl, token, 30);
+  }
   // Without user-supplied IDs, require one unambiguous merchant/store pair in the
   // provider's transaction feed. Empty or mixed feeds cannot establish ownership.
   if (!storeId || !merchantId) {
