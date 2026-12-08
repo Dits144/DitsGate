@@ -153,6 +153,7 @@ async function readStores(fetchImpl, token, storeId) {
 async function readTransactions(fetchImpl, token) {
   let nextPosition = '';
   const seen = new Set();
+  const seenIds = new Set();
   const rows = [];
   const window = transactionWindow();
   for (let page = 0; page < 20; page++) {
@@ -161,6 +162,7 @@ async function readTransactions(fetchImpl, token) {
       filter: { ...window, serviceList: [1, 3] },
       sorter: { field: 'createTime', order: 'descend' },
       next_position: nextPosition,
+      ...(nextPosition ? { last_position: nextPosition } : {}),
     });
     const hasSummaryShape = typeof data.total === 'number' || typeof data.totalCompletedCount === 'number' || Object.hasOwn(data, 'last_position');
     const list = (data.list === null || (data.list === undefined && hasSummaryShape))
@@ -175,7 +177,15 @@ async function readTransactions(fetchImpl, token) {
       const keys = Object.keys(data).join(', ') || 'none';
       throw providerFailure(`Daftar transaksi portal Shopee tidak valid (keys: ${keys}; list: ${list === null ? 'null' : typeof list}; cursor: ${typeof rawCursor}).`);
     }
-    rows.push(...list);
+    let added = 0;
+    for (const row of list) {
+      const id = row && typeof row === 'object' ? scopeText(row.transactionId ?? row.id) : '';
+      if (id && seenIds.has(id)) continue;
+      if (id) seenIds.add(id);
+      added++;
+      rows.push(row);
+    }
+    if (page > 0 && added === 0) return rows;
     if (data.has_more === false || data.hasMore === false) return rows;
     if (typeof data.total === 'number' && data.total >= 0 && rows.length >= data.total) return rows;
     const cursor = rawCursor == null || rawCursor === 0 ? '' : String(rawCursor);
@@ -188,7 +198,7 @@ async function readTransactions(fetchImpl, token) {
     seen.add(cursor);
     nextPosition = cursor;
   }
-  throw providerFailure('Feed portal Shopee melebihi batas halaman.');
+  return rows;
 }
  
 function parsePortalAmount(value) {
