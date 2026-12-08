@@ -166,16 +166,25 @@ async function readTransactions(fetchImpl, token) {
     const list = (data.list === null || (data.list === undefined && hasSummaryShape))
       ? []
       : (data.list ?? data.transactionList ?? data.transaction_list);
-    const rawCursor = data.next_position ?? data.nextPosition ?? data.last_position ?? data.lastPosition;
+    const hasExplicitNext = Object.hasOwn(data, 'next_position') || Object.hasOwn(data, 'nextPosition');
+    const rawCursor = hasExplicitNext
+      ? (data.next_position ?? data.nextPosition)
+      : (data.last_position ?? data.lastPosition);
     const validCursor = rawCursor == null || typeof rawCursor === 'string' || (typeof rawCursor === 'number' && Number.isSafeInteger(rawCursor));
     if (!Array.isArray(list) || !validCursor) {
       const keys = Object.keys(data).join(', ') || 'none';
       throw providerFailure(`Daftar transaksi portal Shopee tidak valid (keys: ${keys}; list: ${list === null ? 'null' : typeof list}; cursor: ${typeof rawCursor}).`);
     }
     rows.push(...list);
+    if (data.has_more === false || data.hasMore === false) return rows;
+    if (typeof data.total === 'number' && data.total >= 0 && rows.length >= data.total) return rows;
     const cursor = rawCursor == null || rawCursor === 0 ? '' : String(rawCursor);
     if (!cursor || list.length === 0) return rows;
-    if (cursor === nextPosition || seen.has(cursor)) throw providerFailure('Cursor transaksi portal Shopee tidak maju.');
+    if (!hasExplicitNext && list.length < 10) return rows;
+    if (cursor === nextPosition || seen.has(cursor)) {
+      if (!hasExplicitNext) return rows;
+      throw providerFailure('Cursor transaksi portal Shopee tidak maju.');
+    }
     seen.add(cursor);
     nextPosition = cursor;
   }
