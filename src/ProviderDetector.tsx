@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowLeft, BellRing, CheckCircle2, Copy, KeyRound, Radio, RefreshCw, ShieldAlert, Smartphone, Unplug } from 'lucide-react';
+import { ArrowLeft, BellRing, CheckCircle2, Copy, Download, KeyRound, Radio, RefreshCw, ShieldAlert, Smartphone, Unplug } from 'lucide-react';
 import { API_ORIGIN, sandboxRequest } from './developer-api';
 import { ProviderIcon } from './ProviderIcon';
 import {
@@ -758,6 +758,83 @@ export default function ProviderDetector({ id }: { id: DetectorProviderId }) {
                 {showAllSignals ? `Filter khusus ${meta.name}` : `Tampilkan semua sinyal (${signals.length})`}
               </button>
             )}
+          </section>
+
+          <section className="card shopee-guide" aria-labelledby="listener-guide-title">
+            <div className="shopee-guide-intro">
+              <span className="shopee-kicker">
+                {id === 'listener' ? 'APLIKASI RESMI · DITSGATE LISTENER (.APK)' : 'PANDUAN PENYIAPAN LISTENER'}
+              </span>
+              <h2 id="listener-guide-title">
+                {id === 'listener'
+                  ? 'Download & Setup Aplikasi Android Listener'
+                  : `Cara menggunakan Android Listener untuk ${meta.name}`}
+              </h2>
+              <p>
+                Pasang aplikasi DitsGate Listener di HP Android kasir/toko untuk meneruskan notifikasi pembayaran masuk secara real-time.
+              </p>
+            </div>
+
+            <div className="shopee-portal-actions" style={{ marginBottom: '16px' }}>
+              <a
+                className="button primary"
+                href="https://github.com/Dits144/DitsGate/releases/latest/download/ditsgate-listener.apk"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <Download size={16} /> Download APK DitsGate Listener (.apk)
+              </a>
+              <button
+                type="button"
+                className="button secondary"
+                onClick={() => void navigator.clipboard?.writeText(`${API_ORIGIN}/api/v1/mutations/ingest`)}
+              >
+                <Copy size={14} /> Salin URL Endpoint
+              </button>
+            </div>
+
+            <div className="shopee-notice" style={{ marginBottom: '16px' }}>
+              <div style={{ width: '100%' }}>
+                <strong>Referensi Endpoint &amp; MacroDroid</strong>
+                <p style={{ margin: '6px 0' }}>
+                  Method: <code>POST</code> · URL: <code>{API_ORIGIN}/api/v1/mutations/ingest</code>
+                </p>
+                <p style={{ margin: '6px 0' }}>
+                  Header: <code>X-Device-Token: dt_••••••</code> · <code>Content-Type: application/json</code>
+                </p>
+                <p style={{ margin: '6px 0 0' }}>
+                  Body JSON: <code>{`{"source_app": "${meta.packageHint}", "title": "{notif_title}", "text": "{notif_body}"}`}</code>
+                </p>
+              </div>
+            </div>
+
+            <ol>
+              <li>
+                <b>Download &amp; install APK Android</b>
+                <span>
+                  Unduh <code>ditsgate-listener.apk</code> lewat tombol di atas dan pasang di HP Android 8+ (izinkan pemasangan dari sumber tidak dikenal).
+                </span>
+              </li>
+              <li>
+                <b>Pasangkan token perangkat</b>
+                <span>
+                  Klik <b>Pasangkan listener</b> untuk membuat token <code>dt_…</code>, lalu tempel di aplikasi bersama URL{' '}
+                  <code>{API_ORIGIN}/api/v1/mutations/ingest</code> dan package <code>{meta.packageHint}</code>.
+                </span>
+              </li>
+              <li>
+                <b>Aktifkan izin Notification Access</b>
+                <span>Buka izin akses notifikasi Android pada aplikasi agar dapat membaca notifikasi pembayaran masuk.</span>
+              </li>
+              <li>
+                <b>Matikan Battery Optimization</b>
+                <span>Nonaktifkan penghematan baterai untuk aplikasi listener agar berjalan stabil di background.</span>
+              </li>
+              <li>
+                <b>Verifikasi sinyal masuk</b>
+                <span>Klik <b>Segarkan sinyal</b> di atas setelah ada transaksi masuk untuk memastikan status berubah menjadi <b>Sinyal diterima</b>.</span>
+              </li>
+            </ol>
           </section>
         </main>
 

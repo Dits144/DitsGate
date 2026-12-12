@@ -155,6 +155,7 @@ export default function ShopeePartner() {
    if(!active.current||id!==sequence.current)return;
    if(data.status!=='connected'||!data.providerConnected)throw new Error('Probe provider belum mengonfirmasi koneksi.');
    setPortalStatus('connected');setPortalTokenInput('');setPortalTransactions(data.transactions);setPortalLastError(null);
+   window.dispatchEvent(new Event('ditsgate:portal-changed'));
    await fetchPortalStatus();
   }catch(cause){if(active.current&&id===sequence.current)setPortalError(message(cause))}
   finally{if(active.current&&id===sequence.current)setPortalBusy(false)}

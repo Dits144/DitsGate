@@ -93,6 +93,7 @@ const sections:{label:string;items:NavItem[]}[]=[
 
 function Shell({p,authChecked}:{p:Props;authChecked:boolean}){
  const merchant=useMerchantSession();
+ const loc=useLocation();
  const[portalBroken,setPortalBroken]=useState(false);
  const[serverBalance,setServerBalance]=useState<number|null>(null);
  const[heldBalance,setHeldBalance]=useState<number>(0);
@@ -105,13 +106,16 @@ function Shell({p,authChecked}:{p:Props;authChecked:boolean}){
   if(!merchant?.token){setPortalBroken(false);setServerBalance(null);setHeldBalance(0);return;}
   let cancelled=false;
   const headers:Record<string,string>=merchant.token!=='cookie_session'?{Authorization:`Bearer ${merchant.token}`}:{};
-  fetch(API_ORIGIN+'/api/v1/shopee-portal',{credentials:'include',headers}).then(r=>r.ok?r.json():null).then(d=>{if(!cancelled)setPortalBroken(d?.data?.status==='session_broken')}).catch(()=>{});
+  const checkPortal=()=>{
+   fetch(API_ORIGIN+'/api/v1/shopee-portal',{credentials:'include',headers}).then(r=>r.ok?r.json():null).then(d=>{if(!cancelled)setPortalBroken(d?.data?.status==='session_broken')}).catch(()=>{});
+  };
+  checkPortal();
   fetch(API_ORIGIN+'/api/v1/balance',{credentials:'include',headers}).then(r=>r.ok?r.json():null).then(d=>{if(!cancelled&&typeof d?.balance==='number'){setServerBalance(d.balance);if(typeof d?.heldBalance==='number')setHeldBalance(d.heldBalance)}}).catch(()=>{});
-  return()=>{cancelled=true};
- },[merchant?.token]);
+  window.addEventListener('ditsgate:portal-changed',checkPortal);
+  return()=>{cancelled=true;window.removeEventListener('ditsgate:portal-changed',checkPortal)};
+ },[merchant?.token,loc.pathname]);
 
  const[mobile,setMobile]=useState(false),[collapsed,setCollapsed]=useState(false),[create,setCreate]=useState(false),[account,setAccount]=useState(false),[alert,setAlert]=useState(false);
- const loc=useLocation();
  useEffect(()=>{setMobile(false);setAccount(false)},[loc.pathname]);
  useEffect(()=>{document.documentElement.dataset.theme=p.s.theme==='system'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):p.s.theme},[p.s.theme]);
  useEffect(()=>{
