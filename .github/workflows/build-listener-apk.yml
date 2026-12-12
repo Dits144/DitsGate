@@ -24,13 +24,16 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK 35 & Build Tools
+      - name: Configure Android SDK
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "sdk.dir=$SDK_DIR" > android-listener/local.properties
+          SDKMGR="$(find "$SDK_DIR/cmdline-tools" -name sdkmanager -type f | head -n1)"
+          if [ -n "$SDKMGR" ]; then
+            (yes | "$SDKMGR" --licenses >/dev/null 2>&1) || true
+            "$SDKMGR" "platforms;android-35" "build-tools;35.0.0"
+          fi
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
