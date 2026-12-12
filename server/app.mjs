@@ -42,7 +42,7 @@ function markPortalBrokenAndNotify(db, userId, lastError, tokenEnc = null) {
  return res.changes;
 }
 
-export async function checkAllPortalConnections(db, { shopeePortalFetch = globalThis.fetch, shopeePortalKey = process.env.DITSGATE_PORTAL_ENCRYPTION_KEY, minIntervalMs = 300_000 } = {}) {
+export async function checkAllPortalConnections(db, { shopeePortalFetch = globalThis.fetch, shopeePortalKey = process.env.DITSGATE_PORTAL_ENCRYPTION_KEY, minIntervalMs = 900_000 } = {}) {
  const keyBuf = portalKey(shopeePortalKey);
  if (!keyBuf || keyBuf.length !== 32) return { checked: 0, broken: 0 };
  const conns = db.prepare("SELECT * FROM shopee_portal_connections WHERE status='connected'").all();

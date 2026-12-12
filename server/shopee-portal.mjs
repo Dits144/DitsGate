@@ -6,7 +6,7 @@ const PORTAL_PATHS = {
   stores: '/merchant/v1/partner-web/get-store-list',
   transactions: '/merchant/v1/partner-web/get-transaction-list',
 };
-const PORTAL_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0';
+const PORTAL_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
 const TOKEN_WINDOW_SECONDS = 7 * 86_400;
 
 export class PortalError extends Error {
@@ -93,32 +93,38 @@ async function portalRequest(fetchImpl, path, token, inner) {
         },
         body,
       });
-      if (response && response.status >= 500 && attempt === 0) {
-        await new Promise(r => setTimeout(r, 600));
+      if (response && (response.status >= 500 || response.status === 429 || response.status === 408) && attempt === 0) {
+        await new Promise(r => setTimeout(r, 800));
         continue;
       }
       break;
     } catch {
       if (attempt === 0) {
-        await new Promise(r => setTimeout(r, 600));
+        await new Promise(r => setTimeout(r, 800));
         continue;
       }
       throw transientFailure('Portal Shopee tidak dapat dijangkau.');
     }
   }
   if (!response) throw transientFailure('Portal Shopee tidak dapat dijangkau.');
+  if (response.status === 429 || response.status === 408) throw transientFailure(`Portal Shopee membatasi permintaan sementara (HTTP ${response.status}).`);
   if (response.status >= 500) throw transientFailure(`Portal Shopee sedang gangguan (${response.status}).`);
-  if (response.ok !== true || (response.url && response.url !== PORTAL_BASE + path) || response.redirected === true) throw providerFailure('Portal Shopee menolak permintaan.');
+  if (response.ok !== true || (response.url && response.url !== PORTAL_BASE + path) || response.redirected === true) {
+    throw providerFailure(`Portal Shopee menolak permintaan (HTTP ${response.status || 'blocked'}).`);
+  }
   let payload;
   try {
     const raw = await response.text();
     if (raw.length > 1_000_000) throw new Error('provider response too large');
     payload = JSON.parse(raw);
   } catch {
-    throw providerFailure('Respons portal Shopee tidak valid.');
+    throw transientFailure('Respons portal Shopee tidak valid.');
   }
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw providerFailure('Respons portal Shopee tidak valid.');
-  if (String(payload.code ?? '') !== '0') throw providerFailure('Token portal Shopee tidak valid atau kedaluwarsa.');
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw transientFailure('Respons portal Shopee tidak valid.');
+  if (String(payload.code ?? '') !== '0') {
+    console.warn('[shopee-portal] non-zero provider code', { path, code: payload.code, msg: payload.msg || payload.message || null });
+    throw providerFailure(`Token portal Shopee tidak valid atau kedaluwarsa (code: ${String(payload.code)}).`);
+  }
   if (!payload.data || typeof payload.data !== 'object' || Array.isArray(payload.data)) throw providerFailure('Data portal Shopee tidak valid.');
   return payload.data;
 }
