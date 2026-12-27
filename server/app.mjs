@@ -42,14 +42,32 @@ function markPortalBrokenAndNotify(db, userId, lastError, tokenEnc = null) {
  return res.changes;
 }
 
-export async function checkAllPortalConnections(db, { shopeePortalFetch = globalThis.fetch, shopeePortalKey = process.env.DITSGATE_PORTAL_ENCRYPTION_KEY, minIntervalMs = 300_000 } = {}) {
+const PORTAL_GRACE_MS = 30 * 60_000;
+
+function markPortalHealthy(db, conn, transactionCount) {
+ return db.prepare("UPDATE shopee_portal_connections SET status='connected',last_checked_at=?,last_error=NULL,transaction_count=?,failing_since=NULL,broken_notified_at=NULL WHERE user_id=? AND token_enc=?").run(now(), transactionCount, conn.user_id, conn.token_enc).changes;
+}
+
+// Timeouts and provider outages only end the session once they have lasted longer than the grace period.
+function recordPortalFailure(db, conn, error) {
+ if (error.transient) {
+  const stamp = now();
+  const graceStart = new Date(Date.now() - PORTAL_GRACE_MS).toISOString();
+  const kept = db.prepare("UPDATE shopee_portal_connections SET last_checked_at=?,last_error=?,failing_since=COALESCE(failing_since,?) WHERE user_id=? AND token_enc=? AND (status='session_broken' OR failing_since IS NULL OR failing_since>?)").run(stamp, error.message, stamp, conn.user_id, conn.token_enc, graceStart).changes;
+  if (kept) return kept;
+ }
+ return markPortalBrokenAndNotify(db, conn.user_id, error.message, conn.token_enc);
+}
+
+export async function checkAllPortalConnections(db, { shopeePortalFetch = globalThis.fetch, shopeePortalKey = process.env.DITSGATE_PORTAL_ENCRYPTION_KEY, minIntervalMs = 300_000, brokenRetryMs = 1_800_000 } = {}) {
  const keyBuf = portalKey(shopeePortalKey);
  if (!keyBuf || keyBuf.length !== 32) return { checked: 0, broken: 0 };
- const conns = db.prepare("SELECT * FROM shopee_portal_connections WHERE status='connected'").all();
- const cutoff = Date.now() - minIntervalMs;
+ const conns = db.prepare('SELECT * FROM shopee_portal_connections').all();
  let checked = 0, broken = 0;
  for (const conn of conns) {
-  if (conn.last_checked_at && Date.parse(conn.last_checked_at) > cutoff) continue;
+  // Broken sessions are retried less often, so a wrongly ended one recovers without a new token.
+  const intervalMs = conn.status === 'connected' ? minIntervalMs : brokenRetryMs;
+  if (conn.last_checked_at && Date.parse(conn.last_checked_at) > Date.now() - intervalMs) continue;
   checked++;
   let token;
   try {
@@ -61,11 +79,11 @@ export async function checkAllPortalConnections(db, { shopeePortalFetch = global
   }
   try {
    const rows = await readShopeePortalFeed({ fetchImpl: shopeePortalFetch, token, merchantId: conn.merchant_id, storeId: conn.store_id });
-   db.prepare("UPDATE shopee_portal_connections SET status='connected',last_checked_at=?,last_error=NULL,transaction_count=? WHERE user_id=? AND token_enc=?").run(now(), rows.length, conn.user_id, conn.token_enc);
+   markPortalHealthy(db, conn, rows.length);
   } catch (e) {
    if (e instanceof PortalError) {
-    markPortalBrokenAndNotify(db, conn.user_id, e.message, conn.token_enc);
-    broken++;
+    recordPortalFailure(db, conn, e);
+    if (!e.transient) broken++;
    }
   }
  }
@@ -93,10 +111,10 @@ export async function syncAdminShopeeTopups(db,{shopeePortalFetch=globalThis.fet
  let rows;
  try{
   rows=await readShopeePortalFeed({fetchImpl:shopeePortalFetch,token,merchantId:conn.merchant_id,storeId:conn.store_id});
-  db.prepare("UPDATE shopee_portal_connections SET status='connected',last_checked_at=?,last_error=NULL,transaction_count=? WHERE user_id=? AND token_enc=?").run(now(),rows.length,conn.user_id,conn.token_enc);
+  markPortalHealthy(db,conn,rows.length);
  }catch(e){
   if(e instanceof PortalError){
-   markPortalBrokenAndNotify(db,conn.user_id,e.message,conn.token_enc);
+   recordPortalFailure(db,conn,e);
    throw fail(e.status,e.message);
   }
   throw e;
@@ -302,7 +320,7 @@ function parseEmv(raw){if(typeof raw!=='string'||!raw.startsWith('000201')||raw.
     }
     const tokenEnc=encryptPortalToken(keyBuf,cfg.token);
     const now=new Date().toISOString();
-    db.prepare("INSERT INTO shopee_portal_connections (user_id,store_id,merchant_id,token_enc,status,last_checked_at,last_error,transaction_count,broken_notified_at,created_at,updated_at) VALUES (?,?,?,?,'connected',?,NULL,0,NULL,?,?) ON CONFLICT(user_id) DO UPDATE SET store_id=excluded.store_id,merchant_id=excluded.merchant_id,token_enc=excluded.token_enc,status='connected',last_checked_at=excluded.last_checked_at,last_error=NULL,transaction_count=0,broken_notified_at=NULL,updated_at=excluded.updated_at").run(owner,verified.storeId,verified.merchantId,tokenEnc,now,now,now);
+    db.prepare("INSERT INTO shopee_portal_connections (user_id,store_id,merchant_id,token_enc,status,last_checked_at,last_error,transaction_count,broken_notified_at,created_at,updated_at) VALUES (?,?,?,?,'connected',?,NULL,0,NULL,?,?) ON CONFLICT(user_id) DO UPDATE SET store_id=excluded.store_id,merchant_id=excluded.merchant_id,token_enc=excluded.token_enc,status='connected',last_checked_at=excluded.last_checked_at,last_error=NULL,transaction_count=0,broken_notified_at=NULL,failing_since=NULL,updated_at=excluded.updated_at").run(owner,verified.storeId,verified.merchantId,tokenEnc,now,now,now);
     return send(res,201,{data:{status:'connected',storeId:verified.storeId,merchantId:verified.merchantId,providerConnected:true,paymentVerified:false,transactions:verified.rows}});
   }
   if(path==='/api/v1/shopee-portal/transactions' && method==='GET'){
@@ -320,12 +338,12 @@ function parseEmv(raw){if(typeof raw!=='string'||!raw.startsWith('000201')||raw.
     }
     try{
       const rows=await readShopeePortalFeed({fetchImpl:shopeePortalFetch,token,merchantId:connection.merchant_id,storeId:connection.store_id});
-      const changed=db.prepare("UPDATE shopee_portal_connections SET status='connected',last_checked_at=?,last_error=NULL,transaction_count=? WHERE user_id=? AND token_enc=?").run(now(),rows.length,owner,connection.token_enc);
-      if(!changed.changes)throw fail(409,'Koneksi portal berubah selama pembacaan mutasi. Segarkan kembali.');
+      const changes=markPortalHealthy(db,connection,rows.length);
+      if(!changes)throw fail(409,'Koneksi portal berubah selama pembacaan mutasi. Segarkan kembali.');
       return send(res,200,{data:rows});
     }catch(e){
       if(e instanceof PortalError){
-        const changes=markPortalBrokenAndNotify(db,owner,e.message,connection.token_enc);
+        const changes=recordPortalFailure(db,connection,e);
         if(!changes)throw fail(409,'Koneksi portal berubah selama pembacaan mutasi. Segarkan kembali.');
         throw fail(e.status,e.message);
       }
@@ -636,7 +654,7 @@ function parseEmv(raw){if(typeof raw!=='string'||!raw.startsWith('000201')||raw.
    catch(e){if(e instanceof PortalError)throw fail(e.status,e.message);throw e;}
    const tokenEnc=encryptPortalToken(keyBuf,cfg.token);
    const stamp=now();
-   db.prepare("INSERT INTO shopee_portal_connections (user_id,store_id,merchant_id,token_enc,status,last_checked_at,last_error,transaction_count,broken_notified_at,created_at,updated_at) VALUES (?,?,?,?,'connected',?,NULL,?,NULL,?,?) ON CONFLICT(user_id) DO UPDATE SET store_id=excluded.store_id,merchant_id=excluded.merchant_id,token_enc=excluded.token_enc,status='connected',last_checked_at=excluded.last_checked_at,last_error=NULL,transaction_count=excluded.transaction_count,broken_notified_at=NULL,updated_at=excluded.updated_at").run(owner,verified.storeId,verified.merchantId,tokenEnc,stamp,verified.rows.length,stamp,stamp);
+   db.prepare("INSERT INTO shopee_portal_connections (user_id,store_id,merchant_id,token_enc,status,last_checked_at,last_error,transaction_count,broken_notified_at,created_at,updated_at) VALUES (?,?,?,?,'connected',?,NULL,?,NULL,?,?) ON CONFLICT(user_id) DO UPDATE SET store_id=excluded.store_id,merchant_id=excluded.merchant_id,token_enc=excluded.token_enc,status='connected',last_checked_at=excluded.last_checked_at,last_error=NULL,transaction_count=excluded.transaction_count,broken_notified_at=NULL,failing_since=NULL,updated_at=excluded.updated_at").run(owner,verified.storeId,verified.merchantId,tokenEnc,stamp,verified.rows.length,stamp,stamp);
    let matched=0;
    if(getTopupMode(db)==='auto'){
     try{const s=await syncAdminShopeeTopups(db,{shopeePortalFetch,shopeePortalKey,force:true});matched=s.matched||0;}catch{}

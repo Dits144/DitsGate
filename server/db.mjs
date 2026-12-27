@@ -108,6 +108,7 @@ export function openDatabase(file) {
      last_error TEXT,
      transaction_count INTEGER NOT NULL DEFAULT 0,
      broken_notified_at TEXT,
+     failing_since TEXT,
      created_at TEXT NOT NULL,
      updated_at TEXT NOT NULL
    );
@@ -201,6 +202,7 @@ export function openDatabase(file) {
         store_id TEXT NOT NULL, merchant_id TEXT NOT NULL, token_enc TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'connected' CHECK(status IN ('connected','session_broken')),
         last_checked_at TEXT, last_error TEXT, transaction_count INTEGER NOT NULL DEFAULT 0,
+        broken_notified_at TEXT, failing_since TEXT,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
       INSERT INTO shopee_portal_connections
@@ -219,6 +221,7 @@ export function openDatabase(file) {
     if (!portalCols.includes('last_error')) db.exec('ALTER TABLE shopee_portal_connections ADD COLUMN last_error TEXT');
     if (!portalCols.includes('transaction_count')) db.exec('ALTER TABLE shopee_portal_connections ADD COLUMN transaction_count INTEGER NOT NULL DEFAULT 0');
     if (!portalCols.includes('broken_notified_at')) db.exec('ALTER TABLE shopee_portal_connections ADD COLUMN broken_notified_at TEXT');
+    if (!portalCols.includes('failing_since')) db.exec('ALTER TABLE shopee_portal_connections ADD COLUMN failing_since TEXT');
   }
   db.transaction = (operation) => () => {
     db.exec('BEGIN IMMEDIATE');

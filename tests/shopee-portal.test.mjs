@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createApp } from '../server/app.mjs';
+import { createApp, checkAllPortalConnections } from '../server/app.mjs';
 import { openDatabase } from '../server/db.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -248,4 +248,72 @@ test('feed cannot mark connected on provider error',async()=>{
  let fail=false;
  const x=await setup(async(url)=>({ok:true,text:async()=>JSON.stringify(fail?{code:200020,data:{}}:url.endsWith('get-store-list')?store:feed)}));
  try{const a=await x.register('feed@sample.test');assert.equal((await x.request('/api/v1/shopee-portal','POST',config,a))[0],201);fail=true;const [status,result]=await x.request('/api/v1/shopee-portal/transactions','GET',undefined,a);assert.equal(status,502);assert.ok(!JSON.stringify(result).includes(secret));assert.equal((await x.request('/api/v1/shopee-portal','GET',undefined,a))[1].data.status,'session_broken')}finally{await x.close()}
+});
+
+test('provider outage keeps the session until the grace period ends, then recovers by itself',async()=>{
+ let mode='ok';
+ const provider=async(url)=>{
+  if(mode==='down')throw new Error('timeout');
+  if(mode==='503')return {ok:false,status:503,text:async()=>''};
+  return {ok:true,text:async()=>JSON.stringify(url.endsWith('get-store-list')?store:feed)};
+ };
+ const x=await setup(provider);
+ try{
+  const a=await x.register('outage@sample.test');
+  assert.equal((await x.request('/api/v1/shopee-portal','POST',config,a))[0],201);
+  const row=()=>x.db.prepare('SELECT * FROM shopee_portal_connections').get();
+  const check=(opts={})=>checkAllPortalConnections(x.db,{shopeePortalFetch:provider,shopeePortalKey:envKey,minIntervalMs:-1,brokenRetryMs:-1,...opts});
+  mode='503';
+  await check();
+  assert.equal(row().status,'connected');assert.match(row().last_error,/HTTP 503/);
+  const since=row().failing_since;assert.ok(since);
+  mode='down';
+  assert.equal((await x.request('/api/v1/shopee-portal/transactions','GET',undefined,a))[0],502);
+  assert.equal(row().status,'connected');assert.equal(row().failing_since,since);
+  x.db.prepare('UPDATE shopee_portal_connections SET failing_since=?').run(new Date(Date.now()-31*60_000).toISOString());
+  await check();
+  assert.equal(row().status,'session_broken');assert.ok(row().broken_notified_at);
+  mode='ok';
+  assert.equal((await check({brokenRetryMs:1_800_000})).checked,0);
+  await check();
+  assert.equal(row().status,'connected');assert.equal(row().failing_since,null);assert.equal(row().last_error,null);assert.equal(row().broken_notified_at,null);
+ }finally{await x.close()}
+});
+
+test('expired token still ends the session on the first check',async()=>{
+ let reply=null;
+ const provider=async(url)=>reply??{ok:true,text:async()=>JSON.stringify(url.endsWith('get-store-list')?store:feed)};
+ for(const [index,expired] of [{ok:false,status:401,text:async()=>''},{ok:true,text:async()=>JSON.stringify({code:200020})}].entries()){
+  reply=null;
+  const x=await setup(provider);
+  try{
+   const a=await x.register(`expired-${index}@sample.test`);
+   assert.equal((await x.request('/api/v1/shopee-portal','POST',config,a))[0],201);
+   reply=expired;
+   await checkAllPortalConnections(x.db,{shopeePortalFetch:provider,shopeePortalKey:envKey,minIntervalMs:-1});
+   assert.equal(x.db.prepare('SELECT status FROM shopee_portal_connections').get().status,'session_broken');
+  }finally{await x.close()}
+ }
+});
+
+test('quiet week and more than 200 transactions both stay connected',async()=>{
+ let mode='ok';
+ const x=await setup(async(url,opts)=>{
+  if(url.endsWith('get-store-list'))return {ok:true,text:async()=>JSON.stringify(store)};
+  if(mode==='quiet')return {ok:true,text:async()=>JSON.stringify({code:0,data:{list:null,next_position:0}})};
+  if(mode==='ok')return {ok:true,text:async()=>JSON.stringify(feed)};
+  const page=Number(JSON.parse(opts.body).data.next_position||0);
+  const list=Array.from({length:10},(_,i)=>({transactionId:`tx-${page}-${i}`,storeId:12345,merchantId:67890,amount:'1.000',createTime:1700000000-page,status:3}));
+  return {ok:true,text:async()=>JSON.stringify({code:0,data:{list,next_position:String(page+1)}})};
+ });
+ try{
+  const a=await x.register('volume@sample.test');
+  assert.equal((await x.request('/api/v1/shopee-portal','POST',config,a))[0],201);
+  for(const [next,count] of [['quiet',0],['busy',200]]){
+   mode=next;
+   const [status,result]=await x.request('/api/v1/shopee-portal/transactions','GET',undefined,a);
+   assert.equal(status,200);assert.equal(result.data.length,count);
+   assert.equal((await x.request('/api/v1/shopee-portal','GET',undefined,a))[1].data.status,'connected');
+  }
+ }finally{await x.close()}
 });

@@ -10,15 +10,18 @@ const PORTAL_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) G
 const TOKEN_WINDOW_SECONDS = 7 * 86_400;
 
 export class PortalError extends Error {
-  constructor(status, message) {
+  constructor(status, message, { transient = false } = {}) {
     super(message);
     this.name = 'PortalError';
     this.status = status;
+    // Transient failures say nothing about the token, so they must not end the session at once.
+    this.transient = transient;
   }
 }
 
 const invalidConfig = message => new PortalError(400, message);
 const providerFailure = message => new PortalError(502, message);
+const transientFailure = message => new PortalError(502, message, { transient: true });
 
 function scopeText(value) {
   if (typeof value === 'number' && Number.isSafeInteger(value)) return String(value);
@@ -91,19 +94,22 @@ async function portalRequest(fetchImpl, path, token, inner) {
       body,
     });
   } catch {
-    throw providerFailure('Portal Shopee tidak dapat dijangkau.');
+    throw transientFailure('Portal Shopee tidak dapat dijangkau.');
   }
-  if (!response || response.ok !== true || (response.url && response.url !== PORTAL_BASE + path) || response.redirected === true) throw providerFailure('Portal Shopee menolak permintaan.');
+  if (response?.status === 401) throw providerFailure('Token portal Shopee tidak valid atau kedaluwarsa (HTTP 401).');
+  if (response && response.ok !== true) throw transientFailure(`Portal Shopee menolak permintaan (HTTP ${Number(response.status) || '?'}).`);
+  if (!response || (response.url && response.url !== PORTAL_BASE + path) || response.redirected === true) throw providerFailure('Portal Shopee menolak permintaan.');
   let payload;
   try {
     const raw = await response.text();
     if (raw.length > 1_000_000) throw new Error('provider response too large');
     payload = JSON.parse(raw);
   } catch {
-    throw providerFailure('Respons portal Shopee tidak valid.');
+    throw transientFailure('Respons portal Shopee tidak valid.');
   }
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw providerFailure('Respons portal Shopee tidak valid.');
-  if (String(payload.code ?? '') !== '0') throw providerFailure('Token portal Shopee tidak valid atau kedaluwarsa.');
+  const code = String(payload.code ?? '');
+  if (code !== '0') throw providerFailure(`Token portal Shopee tidak valid atau kedaluwarsa (kode ${/^-?[0-9]{1,12}$/.test(code) ? code : '?'}).`);
   if (!payload.data || typeof payload.data !== 'object' || Array.isArray(payload.data)) throw providerFailure('Data portal Shopee tidak valid.');
   return payload.data;
 }
@@ -164,7 +170,8 @@ async function readTransactions(fetchImpl, token) {
     seen.add(cursor);
     nextPosition = cursor;
   }
-  throw providerFailure('Feed portal Shopee melebihi batas halaman.');
+  // Rows are newest first: a busy store keeps its latest transactions instead of losing the connection.
+  return rows;
 }
  
 function parsePortalAmount(value) {
@@ -231,7 +238,8 @@ export async function probeShopeePortal({ fetchImpl, token, merchantId, storeId 
   const onStore = scopeText(scopedStore.merchantId ?? scopedStore.merchant_id);
   if (onStore && onStore !== merchantId) throw new PortalError(422, 'Identitas merchant transaksi tidak cocok dengan toko portal.');
   const scopedRows = sanitizePortalTransactions(rows, merchantId, storeId);
-  if (!onStore && scopedRows.length === 0) throw new PortalError(422, 'Cakupan merchant dan toko belum terbukti oleh portal Shopee.');
+  // The scope was proven when connecting, so a store without recent sales is still connected.
+  if (!onStore && rows.length > 0 && scopedRows.length === 0) throw new PortalError(422, 'Cakupan merchant dan toko belum terbukti oleh portal Shopee.');
   return { rows: scopedRows, storeId, merchantId };
 }
 
