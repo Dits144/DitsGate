@@ -18,6 +18,10 @@ import {useMerchantSession,signInMerchant,registerMerchant,signOutMerchant,resto
 import {API_ORIGIN} from './developer-api';
 import {useParams as useDetectorParams} from 'react-router-dom';
 import ProviderDetector, {type DetectorProviderId} from './ProviderDetector';
+import {ProviderIcon} from './ProviderIcon';
+import {motion} from 'framer-motion';
+import gsap from 'gsap';
+import Lenis from 'lenis';
 
 function DetectorRoute(){
  const {id}=useDetectorParams();
@@ -79,16 +83,17 @@ function CreatePayment({s,set,notify,close,onRefreshBalance}:{s:DemoState;set:Se
  return <Modal title="Buat Pembayaran" close={close}><form onSubmit={submit}><div className="form-grid"><label>Order ID eksternal <input required value={orderId} onChange={e=>order(e.target.value)} placeholder="ORDER-001"/></label><label>Nominal (minimal Rp 1.000) <input required type="number" min="1000" step="1" value={amount} onChange={e=>amt(e.target.value)} placeholder="50000"/></label><label>Metode <select value={method} onChange={e=>met(e.target.value)}><option>QRIS</option><option>Transfer Bank</option></select></label><label>Berlaku selama <select value={expiration} onChange={e=>exp(Number(e.target.value))}><option value={15}>15 menit</option><option value={30}>30 menit</option><option value={60}>60 menit</option><option value={1440}>24 jam</option></select></label><label className="full">Deskripsi (opsional)<input value={description} onChange={e=>desc(e.target.value)} placeholder="Pembelian produk"/></label><label className="full">Referensi pelanggan (opsional)<input value={customer} onChange={e=>cust(e.target.value)} placeholder="CUST-001"/></label></div>{error&&<p className="error" role="alert">{error}</p>}<div className="info-line">Biaya platform Rp 100 ditahan saat transaksi dibuat; dikembalikan otomatis jika gagal/batal/kedaluwarsa.</div><div className="modal-actions"><button type="button" className="button secondary" onClick={close}>Batal</button><button className="button primary" type="submit" disabled={busy}>{busy?'Memproses...':'Buat Order'}</button></div></form></Modal>;
 }
 
-type NavItem=[string,string,typeof LayoutDashboard];
+type NavItem=[string,string,typeof LayoutDashboard,string?];
 const sections:{label:string;items:NavItem[]}[]=[
  {label:'UTAMA',items:[['/dashboard','Dashboard',LayoutDashboard],['/dashboard/qris','QRIS Saya',QrCode],['/dashboard/integration-guide','Panduan Integrasi',BookOpen],['/dashboard/detectors','Detektor Pembayaran',Radio]]},
- {label:'PROVIDER DETECTION',items:providers.map(p=>['/dashboard/detectors/'+p.id,p.name,Radio])},
+ {label:'PROVIDER DETECTION',items:providers.map(p=>['/dashboard/detectors/'+p.id,p.name,Radio,p.id])},
  {label:'TRANSAKSI',items:[['/dashboard/transactions','Transaksi',ReceiptText],['/dashboard/mutations','Mutasi Masuk',ArrowLeftRight],['/dashboard/support','Tiket Pengaduan',MessageSquare]]},
  {label:'AKUN',items:[['/dashboard/developers','API & Webhook',Code2],['/dashboard/subscription','Langganan',CreditCard],['/dashboard/settings','Pengaturan',Settings],['/dashboard/banks','Rekening Bank',Building2],['/dashboard/admin','Panel Admin',ShieldCheck]]}
 ];
 
 function Shell({p,authChecked}:{p:Props;authChecked:boolean}){
  const merchant=useMerchantSession();
+ const loc=useLocation();
  const[portalBroken,setPortalBroken]=useState(false);
  const[serverBalance,setServerBalance]=useState<number|null>(null);
  const[heldBalance,setHeldBalance]=useState<number>(0);
@@ -101,15 +106,37 @@ function Shell({p,authChecked}:{p:Props;authChecked:boolean}){
   if(!merchant?.token){setPortalBroken(false);setServerBalance(null);setHeldBalance(0);return;}
   let cancelled=false;
   const headers:Record<string,string>=merchant.token!=='cookie_session'?{Authorization:`Bearer ${merchant.token}`}:{};
-  fetch(API_ORIGIN+'/api/v1/shopee-portal',{credentials:'include',headers}).then(r=>r.ok?r.json():null).then(d=>{if(!cancelled)setPortalBroken(d?.data?.status==='session_broken')}).catch(()=>{});
+  const checkPortal=()=>{
+   fetch(API_ORIGIN+'/api/v1/shopee-portal',{credentials:'include',headers}).then(r=>r.ok?r.json():null).then(d=>{if(!cancelled)setPortalBroken(d?.data?.status==='session_broken')}).catch(()=>{});
+  };
+  checkPortal();
   fetch(API_ORIGIN+'/api/v1/balance',{credentials:'include',headers}).then(r=>r.ok?r.json():null).then(d=>{if(!cancelled&&typeof d?.balance==='number'){setServerBalance(d.balance);if(typeof d?.heldBalance==='number')setHeldBalance(d.heldBalance)}}).catch(()=>{});
-  return()=>{cancelled=true};
- },[merchant?.token]);
+  window.addEventListener('ditsgate:portal-changed',checkPortal);
+  return()=>{cancelled=true;window.removeEventListener('ditsgate:portal-changed',checkPortal)};
+ },[merchant?.token,loc.pathname]);
 
  const[mobile,setMobile]=useState(false),[collapsed,setCollapsed]=useState(false),[create,setCreate]=useState(false),[account,setAccount]=useState(false),[alert,setAlert]=useState(false);
- const loc=useLocation();
  useEffect(()=>{setMobile(false);setAccount(false)},[loc.pathname]);
  useEffect(()=>{document.documentElement.dataset.theme=p.s.theme==='system'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):p.s.theme},[p.s.theme]);
+ useEffect(()=>{
+  if(typeof window==='undefined'||window.matchMedia('(prefers-reduced-motion: reduce)').matches)return;
+  const lenis=new Lenis({
+   duration:0.85,
+   smoothWheel:true,
+   prevent:(node)=>Boolean(node instanceof Element&&node.closest('.sidebar, .modal, .popover, textarea, select'))
+  });
+  let raf=0;
+  const tick=(time:number)=>{lenis.raf(time);raf=requestAnimationFrame(tick);};
+  raf=requestAnimationFrame(tick);
+  return()=>{cancelAnimationFrame(raf);lenis.destroy();};
+ },[]);
+ useEffect(()=>{
+  if(typeof window==='undefined'||window.matchMedia('(prefers-reduced-motion: reduce)').matches)return;
+  const ctx=gsap.context(()=>{
+   gsap.fromTo('.page-head',{opacity:0,y:8},{opacity:1,y:0,duration:0.35,ease:'power2.out',clearProps:'transform'});
+  });
+  return()=>ctx.revert();
+ },[loc.pathname]);
 
  if(!authChecked)return <div className="empty" style={{minHeight:'100vh',justifyContent:'center'}}><p>Memeriksa sesi...</p></div>;
  if(!merchant)return <Navigate to="/login" replace state={{from:loc.pathname}}/>;
@@ -123,9 +150,9 @@ function Shell({p,authChecked}:{p:Props;authChecked:boolean}){
   <div className={'sidebar-backdrop '+(mobile?'open':'')} onClick={()=>setMobile(false)}/>
   <aside className={'sidebar '+(mobile?'mobile-open':'')}>
    <div className="brand"><Link to="/dashboard" className="brand-mark">D</Link><div className="brand-text"><strong>DitsGate</strong><small>Payment infrastructure</small></div><button aria-label="Tutup menu" className="icon-btn mobile-close" onClick={()=>setMobile(false)}><X size={18}/></button></div>
-   <div className="sidebar-scroll">
+   <div className="sidebar-scroll" data-lenis-prevent>
     <div className="balance"><div className="balance-title">Saldo biaya <Wallet size={15}/></div><strong>{idr(balanceShown)}</strong>{heldBalance>0&&<small style={{display:'block',color:'var(--muted)',marginBottom:6}}>Ditahan: {idr(heldBalance)}</small>}<Link to="/dashboard/topup" className="button secondary balance-btn"><Plus size={14}/> Top Up</Link></div>
-    {visibleSections.map(group=><nav key={group.label} aria-label={group.label} className="nav-group"><div className="nav-title">{group.label}</div>{group.items.map(([path,label,Icon])=><NavLink key={path} to={path} end={path==='/dashboard'} className={({isActive})=>'nav-link '+(isActive?'active':'')} title={label}><Icon size={17}/><span>{label}</span></NavLink>)}</nav>)}
+    {visibleSections.map(group=><nav key={group.label} aria-label={group.label} className="nav-group"><div className="nav-title">{group.label}</div>{group.items.map(([path,label,Icon,providerId])=><NavLink key={path} to={path} end={path==='/dashboard'} className={({isActive})=>'nav-link '+(isActive?'active':'')} title={label}>{providerId?<ProviderIcon id={providerId} size={18}/>:<Icon size={17}/>}<span>{label}</span></NavLink>)}</nav>)}
    </div>
    <div className="sidebar-foot"><Link to="/" className="nav-link" title="Beranda publik"><ExternalLink size={17}/><span>Beranda publik</span></Link><button className="nav-link collapse-btn" onClick={()=>setCollapsed(v=>!v)} aria-label={collapsed?'Perluas sidebar':'Ciutkan sidebar'}>{collapsed?<PanelLeftOpen size={17}/>:<PanelLeftClose size={17}/>}<span>Ciutkan sidebar</span></button></div>
   </aside>
@@ -193,25 +220,28 @@ function Overview(p:Props&{open:()=>void;serverBalance:number|null}){
 
  const refresh=async()=>{
   if(!merchant?.token){setServerTx(null);setServerLedger(null);return;}
-  if(merchant.user.role==='admin'){setServerTx([]);setServerLedger([]);return;}
   const headers:Record<string,string>=merchant.token!=='cookie_session'?{Authorization:`Bearer ${merchant.token}`}:{};
   const opts={credentials:'include' as const,headers};
   try{
-   const[txR,ledR,qR,pR,lR,kR,wR]=await Promise.all([
+   const[txR,ledR,qR,pR,lR,cR,kR,wR]=await Promise.all([
     fetch(API_ORIGIN+'/api/v1/transactions',opts).then(r=>r.ok?r.json():null).catch(()=>null),
     fetch(API_ORIGIN+'/api/v1/ledger',opts).then(r=>r.ok?r.json():null).catch(()=>null),
     fetch(API_ORIGIN+'/api/v1/qris',opts).then(r=>r.ok?r.json():null).catch(()=>null),
     fetch(API_ORIGIN+'/api/v1/shopee-portal',opts).then(r=>r.ok?r.json():null).catch(()=>null),
     fetch(API_ORIGIN+'/api/v1/shopee-listener',opts).then(r=>r.ok?r.json():null).catch(()=>null),
+    fetch(API_ORIGIN+'/api/v1/connectors',opts).then(r=>r.ok?r.json():null).catch(()=>null),
     fetch(API_ORIGIN+'/api/v1/api-keys',opts).then(r=>r.ok?r.json():null).catch(()=>null),
     fetch(API_ORIGIN+'/api/v1/webhook-settings',opts).then(r=>r.ok?r.json():null).catch(()=>null),
    ]);
    if(Array.isArray(txR?.data))setServerTx(txR.data.map((r:any)=>({id:r.id,orderId:r.orderId,amount:r.amount,uniqueCode:r.uniqueCode,method:'QRIS',status:r.status,createdAt:r.createdAt,expiresAt:r.expiresAt,description:'',customer:''})));
    if(Array.isArray(ledR?.data))setServerLedger(ledR.data);
-   setHasQris(Array.isArray(qR?.data)&&qR.data.length>0);
-   setHasDetector(pR?.data?.status==='connected'||lR?.data?.status==='receiving'||lR?.data?.status==='awaiting_event');
-   setHasKey(Array.isArray(kR?.data)&&kR.data.some((k:any)=>!k.revokedAt));
-   setHasWebhook(Boolean(wR?.data?.url));
+   if(qR)setHasQris(Array.isArray(qR.data)&&qR.data.length>0);
+   if(pR||lR||cR){
+    const anyConn=Object.values(cR?.data||{}).some((x:any)=>x?.status==='connected');
+    setHasDetector(pR?.data?.status==='connected'||lR?.data?.status==='receiving'||lR?.data?.status==='awaiting_event'||anyConn);
+   }
+   if(kR)setHasKey(Array.isArray(kR.data)&&kR.data.some((k:any)=>!k.revokedAt));
+   if(wR)setHasWebhook(Boolean(wR.data?.url));
   }catch{}
  };
  useEffect(()=>{void refresh();},[merchant?.token]);
@@ -237,7 +267,7 @@ function Overview(p:Props&{open:()=>void;serverBalance:number|null}){
 
  return <>
   <Head title="Dashboard" desc="Pantau aktivitas pembayaran dan integrasi merchant Anda." actions={<><button className="button secondary" onClick={()=>{void refresh();p.notify('Dashboard diperbarui')}}><RefreshCw size={15}/> Segarkan</button><select aria-label="Periode dashboard" value={period} onChange={e=>setPeriod(+e.target.value)}><option value={7}>7 hari</option><option value={30}>30 hari</option><option value={90}>90 hari</option></select></>}/>
-  <div className="kpi-grid">{stats.map(([label,value,sub,Icon])=><div className="card kpi" key={label}><div className="kpi-label">{label}<Icon size={17}/></div><strong>{value}</strong><small>{sub}</small></div>)}</div>
+  <div className="kpi-grid">{stats.map(([label,value,sub,Icon],idx)=><motion.div className="card kpi" key={label} initial={{opacity:0,y:10}} animate={{opacity:1,y:0}} transition={{duration:0.28,delay:idx*0.05}} whileHover={{y:-2}}><div className="kpi-label">{label}<Icon size={17}/></div><strong>{value}</strong><small>{sub}</small></motion.div>)}</div>
   <div className="two-col">
    <section className="card chart-card">
     <div className="section-head"><div><h2>Volume pembayaran</h2><p>Transaksi lunas dalam {period} hari</p></div></div>
@@ -245,7 +275,7 @@ function Overview(p:Props&{open:()=>void;serverBalance:number|null}){
    </section>
    <section className="card checklist">
     <div className="section-head"><div><h2>Langkah integrasi Anda</h2><p>Selesaikan langkah berikut untuk mulai menerima pembayaran.</p></div><strong>{Math.round(steps.filter(x=>x[1]).length/4*100)}%</strong></div>
-    <div className="progress"><span style={{width:(steps.filter(x=>x[1]).length/4*100)+'%'}}/></div>
+    <div className="progress"><motion.span initial={false} animate={{width:(steps.filter(x=>x[1]).length/4*100)+'%'}} transition={{duration:0.45,ease:'easeOut'}}/></div>
     {steps.map(([name,done,path],i)=><Link to={path||'/dashboard/developers'} className="step" key={name}><span className={'step-dot '+(done?'done':'')}>{done?<Check size={14}/>:i+1}</span><span><b>{name}</b><small>{done?'Selesai':'Perlu tindakan'}</small></span><ChevronRight size={16}/></Link>)}
    </section>
   </div>
@@ -271,6 +301,7 @@ function Transactions(p:Props&{open?:()=>void;onRefreshBalance?:()=>void}){
    const json=await res.json() as {data?:Array<{id:string;orderId:string;amount:number;uniqueCode:number;status:string;createdAt:string;expiresAt:string}>};
    if(Array.isArray(json.data)){
     setServerRows(json.data.map(r=>({id:r.id,orderId:r.orderId,amount:r.amount,uniqueCode:r.uniqueCode,method:'QRIS',status:(r.status==='paid'||r.status==='pending'||r.status==='expired'||r.status==='failed'||r.status==='cancelled'?r.status:'pending'),createdAt:r.createdAt,expiresAt:r.expiresAt,description:'',customer:''})));
+    p.onRefreshBalance?.();
    }
   }catch{}
  };
@@ -295,39 +326,45 @@ function Transactions(p:Props&{open?:()=>void;onRefreshBalance?:()=>void}){
   <button type="button" className={'button '+(status==='all'?'primary':'secondary')} onClick={()=>setStatus('all')}><small>ALL</small><b>{sourceRows.length} transaksi</b></button>
   {(['pending','paid','expired'] as const).map(st=>{const list=sumOf(st);return <button type="button" key={st} className={'button '+(status===st?'primary':'secondary')} onClick={()=>setStatus(st)}><small>{st.toUpperCase()}</small><b>{list.length} · {idr(totalAmount(list))}</b></button>})}
  </div>
- <section className="card table-card"><div className="filters"><label className="search-field"><Search size={16}/><input aria-label="Cari ID transaksi atau order" placeholder="Cari ID transaksi / order..." value={search} onChange={e=>setSearch(e.target.value)}/></label><select aria-label="Filter metode" value={method} onChange={e=>setMethod(e.target.value)}><option value="all">Semua metode</option><option>QRIS</option><option>Transfer Bank</option></select><select aria-label="Filter tanggal" value={range} onChange={e=>setRange(e.target.value)}><option value="all">Semua tanggal</option><option value="7">7 hari</option><option value="30">30 hari</option><option value="90">90 hari</option></select><select aria-label="Urutkan" value={sort} onChange={e=>setSort(e.target.value)}><option value="new">Terbaru</option><option value="old">Terlama</option><option value="amount">Nominal tertinggi</option></select></div>{rows.length?<><div className="table-wrap"><table><thead><tr><th>ID Transaksi / Order ID</th><th>Nominal Pokok</th><th>Kode Unik</th><th>Total Bayar</th><th>Status</th><th>Waktu</th><th>Detail &amp; notifikasi</th></tr></thead><tbody>{rows.slice((page-1)*8,page*8).map(t=><tr key={t.id}><td><b>{t.id}</b><small>Order: {t.orderId}</small></td><td>{idr(t.amount)}</td><td>+{t.uniqueCode}</td><td><b>{idr(t.amount+t.uniqueCode)}</b></td><td><Badge tone={t.status==='paid'?'green':t.status==='pending'?'amber':'muted'}>{t.status.toUpperCase()}</Badge></td><td>{date(t.createdAt)}</td><td className="table-actions"><button className="button secondary" onClick={()=>setSelected(t)}>Inspeksi</button>{merchant?.token&&t.status==='pending'&&<button className="button secondary" onClick={()=>void cancelTx(t.id)}>Batalkan</button>}<button className="icon-btn" aria-label={'Salin '+t.id} title="Salin ID" onClick={()=>copy(t.id,p.notify)}><Copy size={16}/></button></td></tr>)}</tbody></table></div><div className="pagination"><span>{rows.length} hasil · Halaman {page} dari {pages}</span><button className="button secondary" disabled={page<=1} onClick={()=>setPage(page-1)}>Sebelumnya</button><button className="button secondary" disabled={page>=pages} onClick={()=>setPage(page+1)}>Berikutnya</button></div></>:<Empty title="Tidak ada transaksi" desc={sourceRows.length?'Coba ubah filter pencarian.':'Transaksi akan muncul saat order dibuat melalui API merchant.'}/>}</section>{selected&&<Modal title="Inspeksi transaksi" close={()=>setSelected(null)}><div className="detail-grid">{[['ID transaksi',selected.id],['Order ID',selected.orderId],['Merchant',merchant?.user.name||p.s.merchant.name],['Nominal pokok',idr(selected.amount)],['Kode unik','+'+String(selected.uniqueCode)],['Total bayar',idr(selected.amount+selected.uniqueCode)],['Metode',selected.method],['Status',statusText[selected.status]],['Dibuat',date(selected.createdAt)],['Kedaluwarsa',date(selected.expiresAt)],['Deskripsi',selected.description||'—'],['Referensi pelanggan',selected.customer||'—']].map(([a,b])=><div key={a}><small>{a}</small><b>{b}</b></div>)}</div><div className="row-actions"><Link className="button primary" to={'/pay/'+selected.id}>Buka checkout <ExternalLink size={14}/></Link><button className="button secondary" onClick={()=>copy(location.origin+'/pay/'+selected.id,p.notify)}><Copy size={14}/> Salin URL</button><Link className="button secondary" to="/dashboard/support/new">Laporkan Kendala</Link></div></Modal>}</>;
+ <section className="card table-card"><div className="filters"><label className="search-field"><Search size={16}/><input aria-label="Cari ID transaksi atau order" placeholder="Cari ID transaksi / order..." value={search} onChange={e=>setSearch(e.target.value)}/></label><select aria-label="Filter metode" value={method} onChange={e=>setMethod(e.target.value)}><option value="all">Semua metode</option><option>QRIS</option><option>Transfer Bank</option></select><select aria-label="Filter tanggal" value={range} onChange={e=>setRange(e.target.value)}><option value="all">Semua tanggal</option><option value="7">7 hari</option><option value="30">30 hari</option><option value="90">90 hari</option></select><select aria-label="Urutkan" value={sort} onChange={e=>setSort(e.target.value)}><option value="new">Terbaru</option><option value="old">Terlama</option><option value="amount">Nominal tertinggi</option></select></div>{rows.length?<><div className="table-wrap"><table><thead><tr><th>ID Transaksi / Order ID</th><th>Nominal Pokok</th><th>Kode Unik</th><th>Total Bayar</th><th>Status</th><th>Waktu</th><th>Detail &amp; notifikasi</th></tr></thead><tbody>{rows.slice((page-1)*8,page*8).map(t=><tr key={t.id}><td><b>{t.id}</b><small>Order: {t.orderId}</small></td><td>{idr(t.amount)}</td><td>+{t.uniqueCode}</td><td><b>{idr(t.amount+t.uniqueCode)}</b></td><td><Badge tone={t.status==='paid'?'green':t.status==='pending'?'amber':'muted'}>{t.status.toUpperCase()}</Badge></td><td>{date(t.createdAt)}</td><td className="table-actions"><button className="button secondary" onClick={()=>setSelected(t)}>Inspeksi</button>{merchant?.token&&t.status==='pending'&&<button className="button secondary" onClick={()=>void cancelTx(t.id)}>Batalkan</button>}<button className="icon-btn" aria-label={'Salin '+t.id} title="Salin ID" onClick={()=>copy(t.id,p.notify)}><Copy size={16}/></button></td></tr>)}</tbody></table></div><div className="pagination"><span>{rows.length} hasil · Halaman {page} dari {pages}</span><button className="button secondary" disabled={page<=1} onClick={()=>setPage(page-1)}>Sebelumnya</button><button className="button secondary" disabled={page>=pages} onClick={()=>setPage(page+1)}>Berikutnya</button></div></>:<Empty title="Tidak ada transaksi" desc={sourceRows.length?'Coba ubah filter pencarian.':'Transaksi akan muncul saat order dibuat melalui API merchant.'}/>}</section>{selected&&<Modal title="Inspeksi transaksi" close={()=>setSelected(null)}><div className="detail-grid">{[['ID transaksi',selected.id],['Order ID',selected.orderId],['Merchant',merchant?.user.name||p.s.merchant.name],['Nominal pokok',idr(selected.amount)],['Kode unik','+'+String(selected.uniqueCode)],['Total bayar',idr(selected.amount+selected.uniqueCode)],['Metode',selected.method],['Status',statusText[selected.status]],['Saldo DitsGate',selected.status==='paid'?'Berkurang -Rp 100':selected.status==='pending'?'Ditahan -Rp 100':'Dikembalikan +Rp 100'],['Dibuat',date(selected.createdAt)],['Kedaluwarsa',date(selected.expiresAt)],['Deskripsi',selected.description||'—'],['Referensi pelanggan',selected.customer||'—']].map(([a,b])=><div key={a}><small>{a}</small><b>{b}</b></div>)}</div><div className="row-actions"><Link className="button primary" to={'/pay/'+selected.id}>Buka checkout <ExternalLink size={14}/></Link><button className="button secondary" onClick={()=>copy(location.origin+'/pay/'+selected.id,p.notify)}><Copy size={14}/> Salin URL</button><Link className="button secondary" to="/dashboard/support/new">Laporkan Kendala</Link></div></Modal>}</>;
 }
 
 function Detectors(p:Props){
  const merchant=useMerchantSession();
  const[portal,setPortal]=useState<{status:string;lastCheckedAt:string|null}|null>(null);
  const[listener,setListener]=useState<{status:string;lastSeenAt:string|null}|null>(null);
+ const[connectors,setConnectors]=useState<Record<string,{status:string;accountLabel?:string;lastCheckedAt?:string|null}>>({});
  useEffect(()=>{
-  if(!merchant?.token){setPortal(null);setListener(null);return;}
+  if(!merchant?.token){setPortal(null);setListener(null);setConnectors({});return;}
   let cancelled=false;
   const headers:Record<string,string>=merchant.token!=='cookie_session'?{Authorization:`Bearer ${merchant.token}`}:{};
   void Promise.all([
    fetch(API_ORIGIN+'/api/v1/shopee-portal',{credentials:'include',headers}).then(r=>r.ok?r.json():null).catch(()=>null),
    fetch(API_ORIGIN+'/api/v1/shopee-listener',{credentials:'include',headers}).then(r=>r.ok?r.json():null).catch(()=>null),
-  ]).then(([pRes,lRes])=>{
+   fetch(API_ORIGIN+'/api/v1/connectors',{credentials:'include',headers}).then(r=>r.ok?r.json():null).catch(()=>null),
+  ]).then(([pRes,lRes,cRes])=>{
    if(cancelled)return;
    if(pRes?.data)setPortal(pRes.data);
    if(lRes?.data)setListener(lRes.data);
+   if(cRes?.data)setConnectors(cRes.data);
   });
   return()=>{cancelled=true};
  },[merchant?.token]);
  const cardStatus=(id:string)=>{
-  if(!merchant)return{label:'Belum terhubung',tone:'muted',detail:'Masuk akun merchant untuk cek status'};
+  if(!merchant)return{label:'Belum terhubung',tone:'muted',detail:'Masuk akun untuk cek status'};
   if(id==='shopee'){
    if(portal?.status==='connected')return{label:'Terhubung',tone:'green',detail:portal.lastCheckedAt?`Cek terakhir: ${date(portal.lastCheckedAt)}`:'Portal aktif'};
    if(portal?.status==='session_broken')return{label:'Sesi berakhir',tone:'amber',detail:'Hubungkan ulang token portal'};
    return{label:'Belum terhubung',tone:'muted',detail:'Token portal belum terpasang'};
   }
+  const conn=connectors[id];
+  if(conn?.status==='connected')return{label:'Terhubung',tone:'green',detail:conn.accountLabel?`Terhubung · ${conn.accountLabel}`:'Konektor aktif'};
+  if(conn?.status==='awaiting_otp')return{label:'Menunggu OTP',tone:'amber',detail:'Masukkan kode OTP GoBiz'};
   if(listener?.status==='receiving')return{label:'Sinyal diterima',tone:'green',detail:listener.lastSeenAt?`Sinyal terakhir: ${date(listener.lastSeenAt)}`:'Listener aktif'};
   if(listener?.status==='awaiting_event')return{label:'Menunggu sinyal',tone:'blue',detail:'Perangkat listener terpasang'};
-  return{label:'Belum terhubung',tone:'muted',detail:'Pasangkan Android listener'};
+  return{label:'Belum aktif',tone:'muted',detail:id==='listener'?'Pasangkan Android listener':'Hubungkan API / OTP atau Android listener'};
  };
- return <><Head title="Detektor Pembayaran" desc="Sumber notifikasi dan pembacaan mutasi pembayaran merchant."/><div className="provider-grid">{providers.map(v=>{const st=cardStatus(v.id);return <Link className="card provider-card" to={'/dashboard/detectors/'+v.id} key={v.id}><span className="provider-icon"><Radio size={20}/></span><div><h2>{v.name}</h2><p>{st.detail}</p><Badge tone={st.tone}>{st.label}</Badge></div><ChevronRight size={17}/></Link>})}</div><div className="info-line">Shopee Partner membaca mutasi langsung dari portal; GoPay, BCA, LinkAja, BRI, Mandiri, dan Aplikasi Listener menerima sinyal notifikasi dari Android Listener.</div></>;
+ return <><Head title="Detektor Pembayaran" desc="Sumber notifikasi dan pembacaan mutasi pembayaran merchant."/><div className="provider-grid">{providers.map((v,idx)=>{const st=cardStatus(v.id);return <motion.div key={v.id} initial={{opacity:0,y:8}} animate={{opacity:1,y:0}} transition={{duration:0.25,delay:idx*0.04}} whileHover={{y:-2}}><Link className="card provider-card" to={'/dashboard/detectors/'+v.id}><span className="provider-icon" style={{background:'transparent',padding:0}}><ProviderIcon id={v.id} size={34}/></span><div><h2>{v.name}</h2><p>{st.detail}</p><Badge tone={st.tone}>{st.label}</Badge></div><ChevronRight size={17}/></Link></motion.div>})}</div><div className="info-line">Shopee Partner membaca mutasi langsung dari portal; GoPay, BCA, LinkAja, BRI, Mandiri, dan Aplikasi Listener menerima sinyal notifikasi dari Android Listener.</div></>;
 }
 
 function Mutations(p:Props){

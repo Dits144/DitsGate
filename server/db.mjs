@@ -112,6 +112,18 @@ export function openDatabase(file) {
      created_at TEXT NOT NULL,
      updated_at TEXT NOT NULL
    );
+   CREATE TABLE IF NOT EXISTS provider_connectors (
+     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     provider TEXT NOT NULL CHECK(provider IN ('gopay','bca','linkaja','bri','mandiri')),
+     account_label TEXT NOT NULL DEFAULT '',
+     credential_enc TEXT NOT NULL DEFAULT '',
+     status TEXT NOT NULL DEFAULT 'unconfigured' CHECK(status IN ('unconfigured','awaiting_otp','connected','session_broken')),
+     last_checked_at TEXT,
+     last_error TEXT,
+     created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL,
+     PRIMARY KEY (user_id, provider)
+   );
   `);
   // Support tickets & messages
   db.exec(`CREATE TABLE IF NOT EXISTS support_tickets (
@@ -246,7 +258,14 @@ export function settleTxInTx(db, tx, nextStatus, actorId = null, customNote = ''
   }
   const updated = db.prepare("UPDATE transactions SET status=? WHERE id=? AND status='pending'").run(nextStatus, tx.id);
   if (!updated.changes) return false;
-  if (nextStatus !== 'paid') {
+  if (nextStatus === 'paid') {
+    const held = db.prepare("SELECT 1 FROM ledger_entries WHERE kind='tx_hold' AND source_id=?").get(tx.id);
+    const paidFee = db.prepare("SELECT 1 FROM ledger_entries WHERE kind='paid_order_fee' AND source_id=?").get(tx.id);
+    if (!held && !paidFee) {
+      db.prepare('INSERT INTO ledger_entries (id,user_id,amount,kind,source_id,actor_id,note,created_at) VALUES (?,?,?,?,?,?,?,?)')
+        .run(randomUUID(), tx.user_id, -TX_FEE, 'paid_order_fee', tx.id, actorId, customNote || `Biaya transaksi berhasil · ${tx.order_id}`, new Date().toISOString());
+    }
+  } else {
     const held = db.prepare("SELECT 1 FROM ledger_entries WHERE kind='tx_hold' AND source_id=?").get(tx.id);
     const refunded = db.prepare("SELECT 1 FROM ledger_entries WHERE kind='tx_refund' AND source_id=?").get(tx.id);
     if (held && !refunded) {

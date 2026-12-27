@@ -265,7 +265,7 @@ test('provider outage keeps the session until the grace period ends, then recove
   const check=(opts={})=>checkAllPortalConnections(x.db,{shopeePortalFetch:provider,shopeePortalKey:envKey,minIntervalMs:-1,brokenRetryMs:-1,...opts});
   mode='503';
   await check();
-  assert.equal(row().status,'connected');assert.match(row().last_error,/HTTP 503/);
+  assert.equal(row().status,'connected');assert.match(row().last_error,/503/);
   const since=row().failing_since;assert.ok(since);
   mode='down';
   assert.equal((await x.request('/api/v1/shopee-portal/transactions','GET',undefined,a))[0],502);

@@ -5,7 +5,7 @@ import { openDatabase, balanceOf, heldBalanceOf, settleTxInTx, expireOverdueInTx
 import { validateWebhookUrl, deliverWebhook } from './outbound-webhook.mjs';
 import { shopeepayConfig } from './shopeepay.mjs';
 import { parsePortalConfig, portalKey, encryptPortalToken, decryptPortalToken, probeShopeePortal, readShopeePortalFeed, PortalError } from './shopee-portal.mjs';
-import { notifyPortalBroken } from './mailer.mjs';
+import { notifyPortalBroken, notifyLowBalance } from './mailer.mjs';
 const keyShape=r=>({id:r.id,name:r.name,prefix:r.prefix,webhookUrl:r.webhook_url,qrisId:r.qris_id,createdAt:r.created_at,lastUsedAt:r.last_used_at,revokedAt:r.revoked_at,environment:'production',deliveryEnabled:true});
 const webhookShape=r=>({url:r?.url??null,secretConfigured:!!r?.secret_hash,createdAt:r?.created_at??null,updatedAt:r?.updated_at??null,deliveryEnabled:true});
 const validName=s=>typeof s==='string'&&s.trim().length>=1&&s.trim().length<=100;
@@ -24,7 +24,7 @@ const getAdminPortalConnection=(db)=>db.prepare("SELECT c.* FROM shopee_portal_c
 
 function markPortalBrokenAndNotify(db, userId, lastError, tokenEnc = null) {
  const stamp = now();
- const existing = db.prepare('SELECT token_enc, broken_notified_at FROM shopee_portal_connections WHERE user_id=?').get(userId);
+ const existing = db.prepare('SELECT token_enc, broken_notified_at, last_checked_at FROM shopee_portal_connections WHERE user_id=?').get(userId);
  if (!existing) return 0;
  if (tokenEnc !== null && existing.token_enc !== tokenEnc) return 0;
  const sql = tokenEnc !== null
@@ -36,7 +36,7 @@ function markPortalBrokenAndNotify(db, userId, lastError, tokenEnc = null) {
   db.prepare('UPDATE shopee_portal_connections SET broken_notified_at=? WHERE user_id=? AND broken_notified_at IS NULL').run(stamp, userId);
   const user = db.prepare('SELECT email, name FROM users WHERE id=?').get(userId);
   if (user?.email) {
-   void notifyPortalBroken({ to: user.email, name: user.name, lastError }).catch(() => {});
+   void notifyPortalBroken({ to: user.email, name: user.name, lastError, lastCheckedAt: existing.last_checked_at || stamp }).catch(() => {});
   }
  }
  return res.changes;
@@ -59,7 +59,7 @@ function recordPortalFailure(db, conn, error) {
  return markPortalBrokenAndNotify(db, conn.user_id, error.message, conn.token_enc);
 }
 
-export async function checkAllPortalConnections(db, { shopeePortalFetch = globalThis.fetch, shopeePortalKey = process.env.DITSGATE_PORTAL_ENCRYPTION_KEY, minIntervalMs = 300_000, brokenRetryMs = 1_800_000 } = {}) {
+export async function checkAllPortalConnections(db, { shopeePortalFetch = globalThis.fetch, shopeePortalKey = process.env.DITSGATE_PORTAL_ENCRYPTION_KEY, minIntervalMs = 900_000, brokenRetryMs = 1_800_000 } = {}) {
  const keyBuf = portalKey(shopeePortalKey);
  if (!keyBuf || keyBuf.length !== 32) return { checked: 0, broken: 0 };
  const conns = db.prepare('SELECT * FROM shopee_portal_connections').all();
@@ -199,7 +199,67 @@ export async function bootstrapAdmin(db,{email=process.env.DITSGATE_ADMIN_EMAIL,
 const digits=(v)=>typeof v==='string'&&/^[0-9]{6,20}$/.test(v);
 const bankShape=(r)=>({id:r.id,bank:r.bank,holder:r.holder,numberMasked:'\u2022\u2022\u2022\u2022 '+r.number.slice(-4),isDefault:!!r.is_default,status:'unverified',createdAt:r.created_at});
 const assetShape=(r)=>({id:r.id,payload:r.payload,provider:r.provider,name:r.name,city:r.city,mode:r.mode,isDefault:!!r.is_default,createdAt:r.created_at});
-const txShape=(r)=>({id:r.id,orderId:r.order_id,amount:r.amount,uniqueCode:r.unique_code,total:r.amount+r.unique_code,qrisId:r.qris_id,status:r.status,createdAt:r.created_at,expiresAt:r.expires_at});
+const txShape=(r,qrisPayload=undefined)=>({id:r.id,orderId:r.order_id,amount:r.amount,uniqueCode:r.unique_code,total:r.amount+r.unique_code,qrisId:r.qris_id,status:r.status,createdAt:r.created_at,expiresAt:r.expires_at,...(qrisPayload?{qrisPayload}:{})});
+function buildDynamicQris(raw,amount,mode='dynamic'){
+ const tags=parseEmv(raw);
+ if(mode==='static')return raw.trim();
+ const flag=mode==='compatible'?'11':'12';
+ const out=tags.filter(t=>t.tag!=='63').map(t=>({...t}));
+ const i=out.findIndex(t=>t.tag==='01');
+ if(i>=0)out[i]={tag:'01',value:flag};else out.splice(1,0,{tag:'01',value:flag});
+ const ex=out.findIndex(t=>t.tag==='54');
+ if(ex>=0)out.splice(ex,1);
+ const cur=out.findIndex(t=>t.tag==='53');
+ out.splice(cur<0?out.length:cur+1,0,{tag:'54',value:String(amount)});
+ const body=out.map(t=>`${t.tag}${String(t.value.length).padStart(2,'0')}${t.value}`).join('')+'6304';
+ let crc=0xffff;
+ for(const byte of Buffer.from(body,'utf8')){crc^=byte<<8;for(let n=0;n<8;n++)crc=(crc&0x8000)?((crc<<1)^0x1021)&0xffff:(crc<<1)&0xffff}
+ return body+crc.toString(16).toUpperCase().padStart(4,'0');
+}
+export async function syncMerchantTransactions(db,{shopeePortalFetch=globalThis.fetch,shopeePortalKey=process.env.DITSGATE_PORTAL_ENCRYPTION_KEY,webhookFetch=globalThis.fetch}={}){
+ const keyBuf=portalKey(shopeePortalKey);
+ if(!keyBuf||keyBuf.length!==32)return {checked:0,matched:0};
+ const pendingUsers=db.prepare("SELECT DISTINCT user_id FROM transactions WHERE status='pending'").all();
+ let checked=0,matched=0;
+ for(const {user_id:uid} of pendingUsers){
+  expireOverdueTransactions(db,uid);
+  const txs=db.prepare("SELECT * FROM transactions WHERE user_id=? AND status='pending' ORDER BY created_at ASC").all(uid);
+  if(!txs.length)continue;
+  const conn=db.prepare("SELECT * FROM shopee_portal_connections WHERE user_id=? AND status='connected'").get(uid);
+  if(!conn)continue;
+  checked++;
+  let token;
+  try{token=decryptPortalToken(keyBuf,conn.token_enc)}catch{continue}
+  let rows;
+  try{rows=await readShopeePortalFeed({fetchImpl:shopeePortalFetch,token,merchantId:conn.merchant_id,storeId:conn.store_id})}catch{continue}
+  const settled=[];
+  db.transaction(()=>{
+   for(const tx of txs){
+    const expected=tx.amount+(tx.unique_code??0);
+    const minMs=Date.parse(tx.created_at)-120_000;
+    const maxMs=Date.parse(tx.expires_at);
+    const hit=rows.find(r=>{
+     if(r.amountIdr!==expected)return false;
+     if(r.createdAt){const ms=Date.parse(r.createdAt);if(Number.isFinite(ms)&&(ms<minMs||ms>maxMs))return false}
+     return true;
+    });
+    if(!hit)continue;
+    settleTxInTx(db,tx,'paid',uid);
+    matched++;
+    settled.push(tx);
+   }
+  })();
+  for(const tx of settled){
+   const keyHook=db.prepare("SELECT webhook_url FROM merchant_api_keys WHERE user_id=? AND qris_id=? AND revoked_at IS NULL AND webhook_url IS NOT NULL ORDER BY created_at DESC LIMIT 1").get(uid,tx.qris_id);
+   const acctHook=db.prepare('SELECT url FROM merchant_webhook_settings WHERE user_id=?').get(uid);
+   const dest=keyHook?.webhook_url||acctHook?.url;
+   if(dest){
+    void deliverWebhook({url:dest,secret:null,fetchImpl:webhookFetch,payload:{event:'payment.paid',transaction_id:tx.id,order_id:tx.order_id,amount:tx.amount,unique_code:tx.unique_code,total_amount:tx.amount+tx.unique_code,status:'paid',paid_at:now()}}).catch(()=>{});
+   }
+  }
+ }
+ return {checked,matched};
+}
 function parseEmv(raw){if(typeof raw!=='string'||!raw.startsWith('000201')||raw.length>4096)throw fail(400,'String QRIS EMVCo tidak valid.');let offset=0,tags=[],seen=new Set;while(offset<raw.length){if(offset+4>raw.length)throw fail(400,'Tag QRIS terpotong.');const tag=raw.slice(offset,offset+2),len=Number(raw.slice(offset+2,offset+4));if(!/^\d\d$/.test(tag)||!/^\d\d$/.test(raw.slice(offset+2,offset+4))||seen.has(tag)||offset+4+len>raw.length)throw fail(400,'Tag QRIS tidak valid.');seen.add(tag);tags.push({tag,value:raw.slice(offset+4,offset+4+len)});offset+=4+len}if(tags.at(-1)?.tag!=='63'||tags.at(-1).value.length!==4)throw fail(400,'Checksum QRIS tidak ditemukan.');let crc=0xffff;for(const byte of Buffer.from(raw.slice(0,-4),'utf8')){crc^=byte<<8;for(let i=0;i<8;i++)crc=(crc&0x8000)?((crc<<1)^0x1021)&0xffff:(crc<<1)&0xffff}if(crc.toString(16).toUpperCase().padStart(4,'0')!==tags.at(-1).value.toUpperCase())throw fail(400,'Checksum QRIS salah.');return tags}
  export function createApp({db=openDatabase(process.env.DITSGATE_DB||'data/ditsgate.sqlite'),allowOrigin='http://127.0.0.1:5179',webhookSecret=process.env.QRISGATE_WEBHOOK_SECRET,shopeePortalFetch=globalThis.fetch,shopeePortalKey=process.env.DITSGATE_PORTAL_ENCRYPTION_KEY}={}){
  const allowedOrigins=new Set(String(allowOrigin||'').split(',').map(s=>s.trim()).filter(Boolean));
@@ -252,7 +312,7 @@ function parseEmv(raw){if(typeof raw!=='string'||!raw.startsWith('000201')||raw.
  if(path==='/api/auth/register'&&method==='POST'){checkRate('reg:'+req.socket.remoteAddress,5,60_000);const input=await body(req);const email=String(input.email||'').trim().toLowerCase(),password=input.password,name=String(input.name||'').trim();if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)||typeof password!=='string'||password.length<12||password.length>256||name.length<2||name.length>100)throw fail(400,'Nama, email, atau password (minimal 12 karakter) tidak valid.');if(process.env.DITSGATE_ADMIN_EMAIL?.trim().toLowerCase()===email)throw fail(403,'Email ini dicadangkan untuk bootstrap administratif.');const id=randomUUID(),pwHash=await passwordHash(password),stamp=now();try{db.transaction(()=>{db.prepare("INSERT INTO users (id,email,password_hash,name,created_at,role) VALUES (?,?,?,?,?,'merchant')").run(id,email,pwHash,name,stamp);db.prepare('INSERT INTO ledger_entries (id,user_id,amount,kind,source_id,actor_id,note,created_at) VALUES (?,?,?,?,?,?,?,?)').run(randomUUID(),id,SIGNUP_BONUS,'signup_bonus',id,null,'Bonus saldo awal pendaftaran',stamp)})()}catch(e){if(e.code==='ERR_SQLITE_ERROR')throw fail(409,'Email sudah terdaftar.');throw e}return send(res,201,{id,email,name,balance:SIGNUP_BONUS})}
  if(path==='/api/auth/login'&&method==='POST'){checkRate('login:'+req.socket.remoteAddress,10,60_000);const input=await body(req),email=String(input.email||'').trim().toLowerCase();const user=db.prepare('SELECT * FROM users WHERE email=?').get(email);if(!user||typeof input.password!=='string'||!(await verifyPassword(input.password,user.password_hash)))throw fail(401,'Email atau password salah.');if(user.is_active===0)throw fail(403,'Akun Anda sedang dinonaktifkan oleh admin.');const token=randomBytes(32).toString('base64url');db.prepare('INSERT INTO sessions VALUES (?,?,?)').run(hash(token),user.id,Date.now()+86_400_000);const isHttps=req.headers['x-forwarded-proto']==='https'||req.socket.encrypted;return send(res,200,{token,expiresIn:86400,user:{id:user.id,email:user.email,name:user.name,role:user.role}},{'set-cookie':`ditsgate_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400${isHttps?'; Secure':''}`})}
  const token=bearer(req),session=token&&db.prepare('SELECT user_id FROM sessions WHERE token_hash=? AND expires_at>?').get(hash(token),Date.now());
- const keyAccess=!session&&token?.startsWith('dg_test_')&&/^\/api\/v1\/transactions$/.test(path)&&['GET','POST'].includes(method);
+ const keyAccess=!session&&token?.startsWith('dg_test_')&&((path==='/api/v1/transactions'&&['GET','POST'].includes(method))||(/^\/api\/v1\/transactions\/[^/]+$/.test(path)&&method==='GET'));
  const apiKey=keyAccess&&db.prepare('SELECT * FROM merchant_api_keys WHERE key_hash=? AND revoked_at IS NULL').get(hash(token));
  if(!session&&!apiKey)throw fail(401,'Autentikasi diperlukan.');
  const owner=session?.user_id??apiKey.user_id;
@@ -266,8 +326,7 @@ function parseEmv(raw){if(typeof raw!=='string'||!raw.startsWith('000201')||raw.
   return send(res,200,{user:{id:u.id,email:u.email,name:u.name,role:u.role}});
  }
  if(path==='/api/v1/shopeepay/config'||path==='/api/v1/shopeepay/check'){
-  if(!session)throw fail(401,'Sesi merchant diperlukan.');
-  if(db.prepare('SELECT role FROM users WHERE id=?').get(owner)?.role!=='merchant')throw fail(403,'Akun merchant diperlukan.');
+  if(!session)throw fail(401,'Sesi diperlukan.');
   if(path==='/api/v1/shopeepay/config'&&method==='GET')return send(res,200,{data:shopeepayConfig(process.env)});
   if(path==='/api/v1/shopeepay/check'&&method==='POST'){
    const x=await body(req);
@@ -280,8 +339,7 @@ function parseEmv(raw){if(typeof raw!=='string'||!raw.startsWith('000201')||raw.
   throw fail(404,'Endpoint tidak ditemukan.');
  }
  if(path==='/api/v1/shopee-listener'||path==='/api/v1/shopee-listener/events'){
-  if(!session)throw fail(401,'Sesi merchant diperlukan.');
-  if(db.prepare('SELECT role FROM users WHERE id=?').get(owner)?.role!=='merchant')throw fail(403,'Akun merchant diperlukan.');
+  if(!session)throw fail(401,'Sesi diperlukan.');
   const device=db.prepare('SELECT * FROM shopee_listener_devices WHERE user_id=?').get(owner);
   const state=()=>({status:device?(device.last_seen_at?'receiving':'awaiting_event'):'unconfigured',providerConnected:false,source:'android_listener',lastSeenAt:device?.last_seen_at??null,createdAt:device?.created_at??null});
   if(path==='/api/v1/shopee-listener/events'&&method==='GET'){
@@ -362,9 +420,105 @@ function parseEmv(raw){if(typeof raw!=='string'||!raw.startsWith('000201')||raw.
     db.prepare('DELETE FROM shopee_portal_connections WHERE user_id=?').run(owner);
     return send(res,200,{ok:true});
   }
+  if(path==='/api/v1/connectors'&&method==='GET'){
+   if(!session)throw fail(401,'Sesi diperlukan.');
+   const rows=db.prepare('SELECT provider,account_label,status,last_checked_at,last_error,updated_at FROM provider_connectors WHERE user_id=?').all(owner);
+   const map=Object.fromEntries(rows.map(r=>[r.provider,{provider:r.provider,accountLabel:r.account_label,status:r.status,lastCheckedAt:r.last_checked_at,lastError:r.last_error,updatedAt:r.updated_at}]));
+   return send(res,200,{data:map});
+  }
+  if(path==='/api/v1/connectors/gopay/otp'&&method==='POST'){
+   if(!session)throw fail(401,'Sesi diperlukan.');
+   const x=await body(req);
+   const digitsPhone=String(x.phone||'').replace(/\D/g,'');
+   const phone=digitsPhone.startsWith('0')?'+62'+digitsPhone.slice(1):digitsPhone.startsWith('62')?'+'+digitsPhone:'';
+   if(!/^\+628[0-9]{7,13}$/.test(phone))throw fail(400,'Masukkan nomor HP GoBiz yang valid (contoh: 08123456789).');
+   const keyBuf=portalKey(shopeePortalKey);
+   if(!keyBuf||keyBuf.length!==32)throw fail(503,'Kunci enkripsi server tidak tersedia.');
+   let otpToken='';
+   try{
+    const gobizRes=await fetch('https://api.gobiz.co.id/goid/otp',{
+     method:'POST',
+     headers:{'Content-Type':'application/json','Accept':'application/json','X-AppVersion':'4.51.0','X-Platform':'Android'},
+     body:JSON.stringify({client_id:'go-biz-web-new',phone_number:phone,channel_type:'sms'}),
+     signal:AbortSignal.timeout(10000),
+    });
+    const gobizJson=await gobizRes.json().catch(()=>({}));
+    if(!gobizRes.ok){
+     const msg=gobizJson?.errors?.[0]?.message||gobizJson?.message||`GoBiz menolak permintaan OTP (${gobizRes.status}).`;
+     throw fail(gobizRes.status>=500?502:400,msg);
+    }
+    otpToken=String(gobizJson?.data?.otp_token||gobizJson?.otp_token||'');
+    if(!otpToken)throw fail(502,'Respons OTP GoBiz tidak menyertakan otp_token.');
+   }catch(e){
+    if(e?.status)throw e;
+    throw fail(502,'Tidak dapat menghubungi API GoBiz. Periksa koneksi atau gunakan Android Listener.');
+   }
+   const credEnc=encryptPortalToken(keyBuf,JSON.stringify({phone,otpToken}));
+   const stamp=now();
+   db.prepare("INSERT INTO provider_connectors (user_id,provider,account_label,credential_enc,status,last_checked_at,last_error,created_at,updated_at) VALUES (?,'gopay',?,?,'awaiting_otp',?,NULL,?,?) ON CONFLICT(user_id,provider) DO UPDATE SET account_label=excluded.account_label,credential_enc=excluded.credential_enc,status='awaiting_otp',last_checked_at=excluded.last_checked_at,last_error=NULL,updated_at=excluded.updated_at").run(owner,phone,credEnc,stamp,stamp,stamp);
+   return send(res,200,{data:{provider:'gopay',status:'awaiting_otp',accountLabel:phone,lastCheckedAt:stamp,message:'Kode OTP telah dikirim ke SMS/WhatsApp GoBiz Anda.'}});
+  }
+  if(path==='/api/v1/connectors/gopay/verify'&&method==='POST'){
+   if(!session)throw fail(401,'Sesi diperlukan.');
+   const x=await body(req);
+   const otp=String(x.otp||'').replace(/\D/g,'');
+   if(!/^[0-9]{4,8}$/.test(otp))throw fail(400,'Kode OTP harus 4–8 digit angka.');
+   const row=db.prepare("SELECT * FROM provider_connectors WHERE user_id=? AND provider='gopay'").get(owner);
+   if(!row||!row.credential_enc)throw fail(400,'Kirim OTP ke nomor GoBiz terlebih dahulu.');
+   const keyBuf=portalKey(shopeePortalKey);
+   if(!keyBuf||keyBuf.length!==32)throw fail(503,'Kunci enkripsi server tidak tersedia.');
+   let parsed;
+   try{parsed=JSON.parse(decryptPortalToken(keyBuf,row.credential_enc));}catch{throw fail(500,'Sesi OTP kedaluwarsa. Kirim ulang OTP.');}
+   let tokenData;
+   try{
+    const gobizRes=await fetch('https://api.gobiz.co.id/goid/token',{
+     method:'POST',
+     headers:{'Content-Type':'application/json','Accept':'application/json','X-AppVersion':'4.51.0','X-Platform':'Android'},
+     body:JSON.stringify({client_id:'go-biz-web-new',grant_type:'otp',data:{otp,otp_token:parsed.otpToken}}),
+     signal:AbortSignal.timeout(10000),
+    });
+    const gobizJson=await gobizRes.json().catch(()=>({}));
+    if(!gobizRes.ok){
+     const msg=gobizJson?.errors?.[0]?.message||gobizJson?.message||`Verifikasi OTP GoBiz gagal (${gobizRes.status}).`;
+     throw fail(gobizRes.status>=500?502:400,msg);
+    }
+    tokenData={phone:parsed.phone,accessToken:gobizJson.access_token,refreshToken:gobizJson.refresh_token};
+   }catch(e){
+    if(e?.status)throw e;
+    throw fail(502,'Gagal menghubungi server GoBiz saat verifikasi OTP.');
+   }
+   const credEnc=encryptPortalToken(keyBuf,JSON.stringify(tokenData));
+   const stamp=now();
+   db.prepare("UPDATE provider_connectors SET credential_enc=?,status='connected',last_checked_at=?,last_error=NULL,updated_at=? WHERE user_id=? AND provider='gopay'").run(credEnc,stamp,stamp,owner);
+   return send(res,200,{data:{provider:'gopay',status:'connected',accountLabel:row.account_label,lastCheckedAt:stamp}});
+  }
+  const connProvider=/^\/api\/v1\/connectors\/(gopay|bca|linkaja|bri|mandiri)$/.exec(path)?.[1];
+  if(connProvider){
+   if(!session)throw fail(401,'Sesi diperlukan.');
+   if(method==='GET'){
+    const r=db.prepare('SELECT provider,account_label,status,last_checked_at,last_error,updated_at FROM provider_connectors WHERE user_id=? AND provider=?').get(owner,connProvider);
+    return send(res,200,{data:r?{provider:r.provider,accountLabel:r.account_label,status:r.status,lastCheckedAt:r.last_checked_at,lastError:r.last_error,updatedAt:r.updated_at}:{provider:connProvider,accountLabel:'',status:'unconfigured',lastCheckedAt:null,lastError:null}});
+   }
+   if(method==='POST'){
+    if(connProvider==='gopay')throw fail(400,'Gunakan endpoint OTP GoBiz untuk menghubungkan GoPay Merchant.');
+    const x=await body(req);
+    const label=typeof x.accountLabel==='string'?x.accountLabel.trim():'';
+    const secret=typeof x.secret==='string'?x.secret.trim():'';
+    if(!label||label.length>120||!secret||secret.length<4||secret.length>4000)throw fail(400,'ID akun / username dan kredensial atau token wajib diisi.');
+    const keyBuf=portalKey(shopeePortalKey);
+    if(!keyBuf||keyBuf.length!==32)throw fail(503,'Kunci enkripsi server tidak tersedia.');
+    const credEnc=encryptPortalToken(keyBuf,JSON.stringify({accountLabel:label,secret}));
+    const stamp=now();
+    db.prepare("INSERT INTO provider_connectors (user_id,provider,account_label,credential_enc,status,last_checked_at,last_error,created_at,updated_at) VALUES (?,?,?,?,'connected',?,NULL,?,?) ON CONFLICT(user_id,provider) DO UPDATE SET account_label=excluded.account_label,credential_enc=excluded.credential_enc,status='connected',last_checked_at=excluded.last_checked_at,last_error=NULL,updated_at=excluded.updated_at").run(owner,connProvider,label,credEnc,stamp,stamp,stamp);
+    return send(res,200,{data:{provider:connProvider,status:'connected',accountLabel:label,lastCheckedAt:stamp}});
+   }
+   if(method==='DELETE'){
+    db.prepare('DELETE FROM provider_connectors WHERE user_id=? AND provider=?').run(owner,connProvider);
+    return send(res,200,{ok:true});
+   }
+  }
   if(path==='/api/v1/api-keys' || path.startsWith('/api/v1/api-keys/') || path.startsWith('/api/v1/webhook-settings')){
   if(!session)throw fail(401,'Sesi akun diperlukan.');
-  if(db.prepare('SELECT role FROM users WHERE id=?').get(owner)?.role!=='merchant')throw fail(403,'Akun merchant diperlukan.');
   if(path==='/api/v1/api-keys'&&method==='GET')return send(res,200,{data:db.prepare('SELECT * FROM merchant_api_keys WHERE user_id=? ORDER BY created_at DESC,id DESC LIMIT 100').all(owner).map(keyShape)});
   if(path==='/api/v1/api-keys'&&method==='POST'){
    const x=await body(req);
@@ -735,17 +889,42 @@ function parseEmv(raw){if(typeof raw!=='string'||!raw.startsWith('000201')||raw.
   const asset=selectedId?db.prepare('SELECT * FROM qris_assets WHERE id=? AND user_id=?').get(selectedId,owner):db.prepare('SELECT * FROM qris_assets WHERE user_id=? AND is_default=1').get(owner);
   if(!asset)throw fail(400,'Kartu QRIS milik akun belum tersedia.');
   if(apiKey?.qris_id&&asset.id!==apiKey.qris_id)throw fail(403,'Kunci dibatasi ke QRIS terpilih.');
-  const id=randomUUID(),unique=0,orderId=x.order_id.trim(),stamp=now(),expiresAt=new Date(Date.now()+expMins*60_000).toISOString();
+  const id=randomUUID(),orderId=x.order_id.trim(),stamp=now(),expiresAt=new Date(Date.now()+expMins*60_000).toISOString();
+  let unique=0;
+  if(x.use_unique_code===true){
+   const used=new Set(db.prepare("SELECT amount+unique_code AS tot FROM transactions WHERE user_id=? AND status='pending'").all(owner).map(r=>r.tot));
+   for(let c=1;c<=99;c++){
+    if(!used.has(x.amount+c)){unique=c;break}
+   }
+   if(!unique)unique=1+Math.floor(Math.random()*99);
+  }
+  const qrisPayload=buildDynamicQris(asset.payload,x.amount+unique,asset.mode);
   try{
    const result=db.transaction(()=>{
     expireOverdueInTx(db,owner);
-    if(balanceOf(db,owner)<TX_FEE)throw fail(409,`Saldo biaya tidak mencukupi (minimal Rp ${TX_FEE} ditahan untuk membuat transaksi).`);
+    const curBalance=balanceOf(db,owner);
+    if(curBalance<TX_FEE){
+     const u=db.prepare('SELECT email,name FROM users WHERE id=?').get(owner);
+     if(u?.email)void notifyLowBalance({to:u.email,name:u.name,balance:curBalance,required:TX_FEE,orderId}).catch(()=>{});
+     throw fail(409,`Saldo biaya tidak mencukupi (minimal Rp ${TX_FEE} ditahan untuk membuat transaksi).`);
+    }
     db.prepare('INSERT INTO transactions VALUES (?,?,?,?,?,?,?,?,?)').run(id,owner,orderId,x.amount,unique,asset.id,'pending',stamp,expiresAt);
     db.prepare('INSERT INTO ledger_entries (id,user_id,amount,kind,source_id,actor_id,note,created_at) VALUES (?,?,?,?,?,?,?,?)').run(randomUUID(),owner,-TX_FEE,'tx_hold',id,owner,`Saldo ditahan untuk transaksi · ${orderId}`,stamp);
-    return {data:txShape(db.prepare('SELECT * FROM transactions WHERE id=?').get(id)),balance:balanceOf(db,owner),heldBalance:heldBalanceOf(db,owner),feeHeld:TX_FEE};
+    return {data:txShape(db.prepare('SELECT * FROM transactions WHERE id=?').get(id),qrisPayload),balance:balanceOf(db,owner),heldBalance:heldBalanceOf(db,owner),feeHeld:TX_FEE};
    })();
    return send(res,201,result);
   }catch(e){if(e.code==='ERR_SQLITE_ERROR')throw fail(409,'Order ID sudah digunakan.');throw e}
+ }
+ const txLookup=/^\/api\/v1\/transactions\/([^/]+)$/.exec(path)?.[1];
+ if(txLookup&&method==='GET'){
+  expireOverdueTransactions(db,owner);
+  const ref=decodeURIComponent(txLookup);
+  const tx=db.prepare('SELECT * FROM transactions WHERE (id=? OR order_id=?) AND user_id=?').get(ref,ref,owner);
+  if(!tx)throw fail(404,'Transaksi tidak ditemukan.');
+  if(apiKey?.qris_id&&tx.qris_id!==apiKey.qris_id)throw fail(403,'Kunci dibatasi ke QRIS terpilih.');
+  const asset=db.prepare('SELECT * FROM qris_assets WHERE id=?').get(tx.qris_id);
+  const qrisPayload=asset?buildDynamicQris(asset.payload,tx.amount+tx.unique_code,asset.mode):undefined;
+  return send(res,200,{data:txShape(tx,qrisPayload)});
  }
  const merchantTxId=/^\/api\/v1\/transactions\/([a-f0-9-]{36})$/.exec(path)?.[1];
  if(merchantTxId&&method==='PATCH'){
