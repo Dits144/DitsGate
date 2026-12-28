@@ -262,7 +262,7 @@ test('provider outage keeps the session until the grace period ends, then recove
   const a=await x.register('outage@sample.test');
   assert.equal((await x.request('/api/v1/shopee-portal','POST',config,a))[0],201);
   const row=()=>x.db.prepare('SELECT * FROM shopee_portal_connections').get();
-  const check=(opts={})=>checkAllPortalConnections(x.db,{shopeePortalFetch:provider,shopeePortalKey:envKey,minIntervalMs:-1,brokenRetryMs:-1,...opts});
+  const check=(opts={})=>checkAllPortalConnections(x.db,{shopeePortalFetch:provider,shopeePortalKey:envKey,minIntervalMs:-1,outageRetryMs:-1,brokenRetryMs:-1,...opts});
   mode='503';
   await check();
   assert.equal(row().status,'connected');assert.match(row().last_error,/503/);
@@ -274,7 +274,7 @@ test('provider outage keeps the session until the grace period ends, then recove
   await check();
   assert.equal(row().status,'session_broken');assert.ok(row().broken_notified_at);
   mode='ok';
-  assert.equal((await check({brokenRetryMs:1_800_000})).checked,0);
+  assert.equal((await check({outageRetryMs:300_000})).checked,0);
   await check();
   assert.equal(row().status,'connected');assert.equal(row().failing_since,null);assert.equal(row().last_error,null);assert.equal(row().broken_notified_at,null);
  }finally{await x.close()}
@@ -288,7 +288,7 @@ test('Shopee internal error codes do not count as an expired token',async()=>{
   const a=await x.register('outage-code@sample.test');
   assert.equal((await x.request('/api/v1/shopee-portal','POST',config,a))[0],201);
   for(code of [99702,2001001]){
-   await checkAllPortalConnections(x.db,{shopeePortalFetch:provider,shopeePortalKey:envKey,minIntervalMs:-1});
+   await checkAllPortalConnections(x.db,{shopeePortalFetch:provider,shopeePortalKey:envKey,minIntervalMs:-1,outageRetryMs:-1});
    const row=x.db.prepare('SELECT * FROM shopee_portal_connections').get();
    assert.equal(row.status,'connected');assert.match(row.last_error,new RegExp(`gangguan .*${code}`));assert.equal(row.broken_notified_at,null);
   }
@@ -305,8 +305,10 @@ test('expired token still ends the session on the first check',async()=>{
    const a=await x.register(`expired-${index}@sample.test`);
    assert.equal((await x.request('/api/v1/shopee-portal','POST',config,a))[0],201);
    reply=expired;
-   await checkAllPortalConnections(x.db,{shopeePortalFetch:provider,shopeePortalKey:envKey,minIntervalMs:-1});
-   assert.equal(x.db.prepare('SELECT status FROM shopee_portal_connections').get().status,'session_broken');
+   x.db.prepare('UPDATE shopee_portal_connections SET failing_since=?').run(new Date().toISOString());
+   await checkAllPortalConnections(x.db,{shopeePortalFetch:provider,shopeePortalKey:envKey,minIntervalMs:-1,outageRetryMs:-1});
+   const row=x.db.prepare('SELECT status,failing_since FROM shopee_portal_connections').get();
+   assert.equal(row.status,'session_broken');assert.equal(row.failing_since,null);
   }finally{await x.close()}
  }
 });
@@ -331,4 +333,48 @@ test('quiet week and more than 200 transactions both stay connected',async()=>{
    assert.equal((await x.request('/api/v1/shopee-portal','GET',undefined,a))[1].data.status,'connected');
   }
  }finally{await x.close()}
+});
+
+test('sync key renews only the connected store and can be revoked',async()=>{
+ let currentStore=store,currentFeed=feed;
+ const x=await setup(async(url)=>({ok:true,text:async()=>JSON.stringify(url.endsWith('get-store-list')?currentStore:currentFeed)}));
+ const path='/api/v1/shopee-portal/token-sync',renew={token:'B:renewed-token'};
+ try{
+  const a=await x.register('sync@sample.test');
+  const [created,{key}]=await x.request('/api/v1/shopee-portal/sync-key','POST',{},a);
+  assert.equal(created,201);assert.match(key,/^ps_/);
+  assert.ok(!JSON.stringify(x.db.prepare('SELECT * FROM shopee_portal_sync_keys').all()).includes(key));
+  assert.equal((await x.request(path,'POST',renew,key))[0],409);
+  assert.equal((await x.request('/api/v1/shopee-portal','POST',config,a))[0],201);
+  for(const credential of [undefined,a,'ps_'+'x'.repeat(43)])assert.equal((await x.request(path,'POST',renew,credential))[0],401);
+  for(const other of ['/api/auth/me','/api/v1/shopee-portal','/api/v1/shopee-portal/transactions','/api/v1/shopee-portal/sync-key'])assert.equal((await x.request(other,'GET',undefined,key))[0],401);
+  x.db.prepare("UPDATE shopee_portal_connections SET status='session_broken',last_error='expired',broken_notified_at='2026-01-01'").run();
+  assert.deepEqual((await x.request(path,'GET',undefined,key))[1],{data:{status:'session_broken'}});
+  const row=()=>x.db.prepare('SELECT * FROM shopee_portal_connections').get();
+  const before=row();
+  currentStore={code:0,data:{list:[{storeId:22222}],storeCount:1}};
+  currentFeed={code:0,data:{list:[{...feed.data.list[0],storeId:22222}],next_position:''}};
+  assert.equal((await x.request(path,'POST',{token:'B:other-store-token'},key))[0],422);
+  assert.deepEqual(row(),before);
+  currentStore=store;currentFeed=feed;
+  assert.equal((await x.request(path,'POST',renew,key))[0],200);
+  assert.equal(row().status,'connected');assert.notEqual(row().token_enc,before.token_enc);assert.equal(row().last_error,null);assert.equal(row().broken_notified_at,null);assert.equal(row().store_id,'12345');
+  const [,rotated]=await x.request('/api/v1/shopee-portal/sync-key','POST',{},a);
+  assert.equal((await x.request(path,'GET',undefined,key))[0],401);
+  assert.equal((await x.request(path,'GET',undefined,rotated.key))[0],200);
+  assert.equal((await x.request('/api/v1/shopee-portal/sync-key','DELETE',undefined,a))[0],200);
+  assert.equal((await x.request(path,'GET',undefined,rotated.key))[0],401);
+ }finally{await x.close()}
+});
+
+test('extension origin is accepted only on the token sync route',async()=>{
+ const db=openDatabase(':memory:');
+ const {server}=createApp({db,shopeePortalKey:envKey});
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+ try{
+  const get=async(path,origin)=>(await fetch(`http://127.0.0.1:${server.address().port}${path}`,{headers:{origin}})).status;
+  assert.equal(await get('/api/v1/shopee-portal/token-sync','chrome-extension://abc'),401);
+  assert.equal(await get('/api/v1/shopee-portal/token-sync','https://evil.test'),403);
+  assert.equal(await get('/api/v1/shopee-portal','chrome-extension://abc'),403);
+ }finally{await new Promise(resolve=>server.close(resolve));db.close()}
 });

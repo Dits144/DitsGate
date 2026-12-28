@@ -112,6 +112,10 @@ export function openDatabase(file) {
      created_at TEXT NOT NULL,
      updated_at TEXT NOT NULL
    );
+   CREATE TABLE IF NOT EXISTS shopee_portal_sync_keys (
+     user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+     key_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, last_used_at TEXT
+   );
    CREATE TABLE IF NOT EXISTS provider_connectors (
      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
      provider TEXT NOT NULL CHECK(provider IN ('gopay','bca','linkaja','bri','mandiri')),

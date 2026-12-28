@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "DitsGate Shopee Sync",
+  "version": "1.0.0",
+  "description": "Memperbarui token portal Shopee Partner di DitsGate secara otomatis.",
+  "minimum_chrome_version": "120",
+  "permissions": ["webRequest", "storage", "alarms"],
+  "host_permissions": [
+    "https://partner.shopee.co.id/*",
+    "https://shopeepay.shopee.co.id/*",
+    "https://api.ditsgate.prefixxx.web.id/*"
+  ],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "DitsGate Shopee Sync", "default_popup": "popup.html" }
+}

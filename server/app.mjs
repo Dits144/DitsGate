@@ -43,6 +43,7 @@ function markPortalBrokenAndNotify(db, userId, lastError, tokenEnc = null) {
 }
 
 const PORTAL_GRACE_MS = 30 * 60_000;
+const PORTAL_SYNC_PATH = '/api/v1/shopee-portal/token-sync';
 
 function markPortalHealthy(db, conn, transactionCount) {
  return db.prepare("UPDATE shopee_portal_connections SET status='connected',last_checked_at=?,last_error=NULL,transaction_count=?,failing_since=NULL,broken_notified_at=NULL WHERE user_id=? AND token_enc=?").run(now(), transactionCount, conn.user_id, conn.token_enc).changes;
@@ -55,18 +56,21 @@ function recordPortalFailure(db, conn, error) {
   const graceStart = new Date(Date.now() - PORTAL_GRACE_MS).toISOString();
   const kept = db.prepare("UPDATE shopee_portal_connections SET last_checked_at=?,last_error=?,failing_since=COALESCE(failing_since,?) WHERE user_id=? AND token_enc=? AND (status='session_broken' OR failing_since IS NULL OR failing_since>?)").run(stamp, error.message, stamp, conn.user_id, conn.token_enc, graceStart).changes;
   if (kept) return kept;
+ } else {
+  // A rejected token is not an outage, so it leaves the fast retry schedule.
+  db.prepare('UPDATE shopee_portal_connections SET failing_since=NULL WHERE user_id=? AND token_enc=?').run(conn.user_id, conn.token_enc);
  }
  return markPortalBrokenAndNotify(db, conn.user_id, error.message, conn.token_enc);
 }
 
-export async function checkAllPortalConnections(db, { shopeePortalFetch = globalThis.fetch, shopeePortalKey = process.env.DITSGATE_PORTAL_ENCRYPTION_KEY, minIntervalMs = 900_000, brokenRetryMs = 1_800_000 } = {}) {
+export async function checkAllPortalConnections(db, { shopeePortalFetch = globalThis.fetch, shopeePortalKey = process.env.DITSGATE_PORTAL_ENCRYPTION_KEY, minIntervalMs = 900_000, outageRetryMs = 300_000, brokenRetryMs = 1_800_000 } = {}) {
  const keyBuf = portalKey(shopeePortalKey);
  if (!keyBuf || keyBuf.length !== 32) return { checked: 0, broken: 0 };
  const conns = db.prepare('SELECT * FROM shopee_portal_connections').all();
  let checked = 0, broken = 0;
  for (const conn of conns) {
-  // Broken sessions are retried less often, so a wrongly ended one recovers without a new token.
-  const intervalMs = conn.status === 'connected' ? minIntervalMs : brokenRetryMs;
+  // Outages are retried quickly; rejected tokens rarely, in case Shopee rejected one by mistake.
+  const intervalMs = conn.failing_since ? outageRetryMs : conn.status === 'connected' ? minIntervalMs : brokenRetryMs;
   if (conn.last_checked_at && Date.parse(conn.last_checked_at) > Date.now() - intervalMs) continue;
   checked++;
   let token;
@@ -264,7 +268,7 @@ function parseEmv(raw){if(typeof raw!=='string'||!raw.startsWith('000201')||raw.
  export function createApp({db=openDatabase(process.env.DITSGATE_DB||'data/ditsgate.sqlite'),allowOrigin='http://127.0.0.1:5179',webhookSecret=process.env.QRISGATE_WEBHOOK_SECRET,shopeePortalFetch=globalThis.fetch,shopeePortalKey=process.env.DITSGATE_PORTAL_ENCRYPTION_KEY}={}){
  const allowedOrigins=new Set(String(allowOrigin||'').split(',').map(s=>s.trim()).filter(Boolean));
  const rateLimiter=new Map();function checkRate(key,maxReq,windowMs){const ts=Date.now();let arr=rateLimiter.get(key)??[];arr=arr.filter(t=>ts-t<windowMs);if(arr.length>=maxReq)throw fail(429,'Terlalu banyak percobaan. Coba lagi nanti.');arr.push(ts);rateLimiter.set(key,arr)}
- const handler=async(req,res)=>{const origin=req.headers.origin;const originAllowed=Boolean(origin&&allowedOrigins.has(origin));if(origin&&!originAllowed){return send(res,403,{error:'Origin tidak diizinkan.'})}const url=new URL(req.url||'/',`http://${req.headers.host||'localhost'}`);const path=url.pathname;const method=req.method||'GET';if(originAllowed){res.setHeader('access-control-allow-origin',origin);res.setHeader('access-control-allow-credentials','true');res.setHeader('vary','Origin')}
+ const handler=async(req,res)=>{const origin=req.headers.origin;const originAllowed=Boolean(origin&&allowedOrigins.has(origin));if(origin&&!originAllowed&&!(req.url===PORTAL_SYNC_PATH&&origin.startsWith('chrome-extension://'))){return send(res,403,{error:'Origin tidak diizinkan.'})}const url=new URL(req.url||'/',`http://${req.headers.host||'localhost'}`);const path=url.pathname;const method=req.method||'GET';if(originAllowed){res.setHeader('access-control-allow-origin',origin);res.setHeader('access-control-allow-credentials','true');res.setHeader('vary','Origin')}
  if(method==='OPTIONS'){if(!originAllowed)return send(res,403,{error:'Origin tidak diizinkan.'});res.writeHead(204,{'access-control-allow-methods':'GET, POST, PUT, PATCH, DELETE, OPTIONS','access-control-allow-headers':'Authorization, Content-Type','access-control-allow-credentials':'true'});return res.end()}
  try{
  if(path==='/api/health'&&method==='GET')return send(res,200,{ok:true,mode:'production'});
@@ -308,6 +312,28 @@ function parseEmv(raw){if(typeof raw!=='string'||!raw.startsWith('000201')||raw.
    return {duplicate:false,row:db.prepare('SELECT * FROM shopee_listener_events WHERE id=?').get(id)};
   })();
   return send(res,result.duplicate?200:202,{data:{id:result.row.id,eventId:result.row.event_id,amount:result.row.amount,occurredAt:result.row.occurred_at,issuer:result.row.issuer,receivedAt:result.row.received_at,verification:'unverified_listener_signal'},duplicate:result.duplicate,notice:'Sinyal belum memverifikasi settlement dan tidak mengubah status transaksi.'});
+ }
+ // A sync key belongs to the browser extension. It can only renew the token of the store that is already connected.
+ if(path===PORTAL_SYNC_PATH&&(method==='GET'||method==='POST')){
+  const syncKey=bearer(req);
+  const link=syncKey?.startsWith('ps_')&&db.prepare('SELECT k.user_id FROM shopee_portal_sync_keys k JOIN users u ON u.id=k.user_id WHERE k.key_hash=? AND u.is_active!=0').get(hash(syncKey));
+  if(!link)throw fail(401,'Kunci sinkron tidak valid.');
+  db.prepare('UPDATE shopee_portal_sync_keys SET last_used_at=? WHERE user_id=?').run(now(),link.user_id);
+  const connection=db.prepare('SELECT * FROM shopee_portal_connections WHERE user_id=?').get(link.user_id);
+  if(method==='GET')return send(res,200,{data:{status:connection?.status??'unconfigured'}});
+  checkRate('portal-sync:'+link.user_id,6,60_000);
+  const cfg=parsePortalConfig(await body(req));
+  if(!connection)throw fail(409,'Hubungkan toko sekali di halaman Shopee Partner DitsGate sebelum memakai ekstensi.');
+  const keyBuf=portalKey(shopeePortalKey);
+  if(!keyBuf)throw fail(503,'Kunci enkripsi token tidak tersedia.');
+  let verified;
+  try{verified=await probeShopeePortal({fetchImpl:shopeePortalFetch,token:cfg.token,merchantId:connection.merchant_id,storeId:connection.store_id});}
+  catch(e){if(e instanceof PortalError)throw fail(e.status,e.message);throw e;}
+  const tokenEnc=encryptPortalToken(keyBuf,cfg.token);
+  const renewed=db.prepare('UPDATE shopee_portal_connections SET token_enc=?,updated_at=? WHERE user_id=? AND token_enc=?').run(tokenEnc,now(),link.user_id,connection.token_enc).changes;
+  if(!renewed)throw fail(409,'Koneksi portal berubah selama pembaruan token. Coba lagi.');
+  markPortalHealthy(db,{user_id:link.user_id,token_enc:tokenEnc},verified.rows.length);
+  return send(res,200,{data:{status:'connected'}});
  }
  if(path==='/api/auth/register'&&method==='POST'){checkRate('reg:'+req.socket.remoteAddress,5,60_000);const input=await body(req);const email=String(input.email||'').trim().toLowerCase(),password=input.password,name=String(input.name||'').trim();if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)||typeof password!=='string'||password.length<12||password.length>256||name.length<2||name.length>100)throw fail(400,'Nama, email, atau password (minimal 12 karakter) tidak valid.');if(process.env.DITSGATE_ADMIN_EMAIL?.trim().toLowerCase()===email)throw fail(403,'Email ini dicadangkan untuk bootstrap administratif.');const id=randomUUID(),pwHash=await passwordHash(password),stamp=now();try{db.transaction(()=>{db.prepare("INSERT INTO users (id,email,password_hash,name,created_at,role) VALUES (?,?,?,?,?,'merchant')").run(id,email,pwHash,name,stamp);db.prepare('INSERT INTO ledger_entries (id,user_id,amount,kind,source_id,actor_id,note,created_at) VALUES (?,?,?,?,?,?,?,?)').run(randomUUID(),id,SIGNUP_BONUS,'signup_bonus',id,null,'Bonus saldo awal pendaftaran',stamp)})()}catch(e){if(e.code==='ERR_SQLITE_ERROR')throw fail(409,'Email sudah terdaftar.');throw e}return send(res,201,{id,email,name,balance:SIGNUP_BONUS})}
  if(path==='/api/auth/login'&&method==='POST'){checkRate('login:'+req.socket.remoteAddress,10,60_000);const input=await body(req),email=String(input.email||'').trim().toLowerCase();const user=db.prepare('SELECT * FROM users WHERE email=?').get(email);if(!user||typeof input.password!=='string'||!(await verifyPassword(input.password,user.password_hash)))throw fail(401,'Email atau password salah.');if(user.is_active===0)throw fail(403,'Akun Anda sedang dinonaktifkan oleh admin.');const token=randomBytes(32).toString('base64url');db.prepare('INSERT INTO sessions VALUES (?,?,?)').run(hash(token),user.id,Date.now()+86_400_000);const isHttps=req.headers['x-forwarded-proto']==='https'||req.socket.encrypted;return send(res,200,{token,expiresIn:86400,user:{id:user.id,email:user.email,name:user.name,role:user.role}},{'set-cookie':`ditsgate_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400${isHttps?'; Secure':''}`})}
@@ -361,6 +387,22 @@ function parseEmv(raw){if(typeof raw!=='string'||!raw.startsWith('000201')||raw.
    return send(res,200,{ok:true});
   }
   throw fail(404,'Endpoint tidak ditemukan.');
+  }
+  if(path==='/api/v1/shopee-portal/sync-key'){
+    if(!session)throw fail(401,'Sesi diperlukan.');
+    if(method==='GET'){
+      const row=db.prepare('SELECT created_at,last_used_at FROM shopee_portal_sync_keys WHERE user_id=?').get(owner);
+      return send(res,200,{data:{active:Boolean(row),createdAt:row?.created_at??null,lastUsedAt:row?.last_used_at??null}});
+    }
+    if(method==='POST'){
+      const key='ps_'+randomBytes(32).toString('base64url'),stamp=now();
+      db.prepare('INSERT INTO shopee_portal_sync_keys (user_id,key_hash,created_at) VALUES (?,?,?) ON CONFLICT(user_id) DO UPDATE SET key_hash=excluded.key_hash,created_at=excluded.created_at,last_used_at=NULL').run(owner,hash(key),stamp);
+      return send(res,201,{data:{active:true,createdAt:stamp,lastUsedAt:null},key});
+    }
+    if(method==='DELETE'){
+      db.prepare('DELETE FROM shopee_portal_sync_keys WHERE user_id=?').run(owner);
+      return send(res,200,{ok:true});
+    }
   }
   if(path==='/api/v1/shopee-portal' && method==='POST'){
     if(!session)throw fail(401,'Sesi diperlukan.');
