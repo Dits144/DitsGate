@@ -280,6 +280,21 @@ test('provider outage keeps the session until the grace period ends, then recove
  }finally{await x.close()}
 });
 
+test('Shopee internal error codes do not count as an expired token',async()=>{
+ let code=0;
+ const provider=async(url)=>({ok:true,text:async()=>JSON.stringify(code?{code,msg:'context deadline exceeded'}:url.endsWith('get-store-list')?store:feed)});
+ const x=await setup(provider);
+ try{
+  const a=await x.register('outage-code@sample.test');
+  assert.equal((await x.request('/api/v1/shopee-portal','POST',config,a))[0],201);
+  for(code of [99702,2001001]){
+   await checkAllPortalConnections(x.db,{shopeePortalFetch:provider,shopeePortalKey:envKey,minIntervalMs:-1});
+   const row=x.db.prepare('SELECT * FROM shopee_portal_connections').get();
+   assert.equal(row.status,'connected');assert.match(row.last_error,new RegExp(`gangguan .*${code}`));assert.equal(row.broken_notified_at,null);
+  }
+ }finally{await x.close()}
+});
+
 test('expired token still ends the session on the first check',async()=>{
  let reply=null;
  const provider=async(url)=>reply??{ok:true,text:async()=>JSON.stringify(url.endsWith('get-store-list')?store:feed)};

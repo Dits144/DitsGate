@@ -8,6 +8,8 @@ const PORTAL_PATHS = {
 };
 const PORTAL_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
 const TOKEN_WINDOW_SECONDS = 7 * 86_400;
+// Seen in production, and neither rejects the token: 99702 is a timeout and 2001001 a crash inside Shopee's own backend.
+const PROVIDER_OUTAGE_CODES = new Set(['99702', '2001001']);
 
 export class PortalError extends Error {
   constructor(status, message, transient = false) {
@@ -126,6 +128,7 @@ async function portalRequest(fetchImpl, path, token, inner) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw transientFailure('Respons portal Shopee tidak valid.');
   if (String(payload.code ?? '') !== '0') {
     console.warn('[shopee-portal] non-zero provider code', { path, code: payload.code, msg: payload.msg || payload.message || null });
+    if (PROVIDER_OUTAGE_CODES.has(String(payload.code))) throw transientFailure(`Server Shopee sedang gangguan (code: ${String(payload.code)}).`);
     throw providerFailure(`Token portal Shopee tidak valid atau kedaluwarsa (code: ${String(payload.code)}).`);
   }
   if (!payload.data || typeof payload.data !== 'object' || Array.isArray(payload.data)) throw providerFailure('Data portal Shopee tidak valid.');
